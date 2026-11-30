@@ -287,7 +287,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		body["repo"] = "gitee.com/example/ordinal"
 		body["fragment"] = "第二条"
 		api.incoming = lark.LarkMessage{MessageID: next, MessageType: "text", SenderID: "ou_expert", SenderType: "user", CreateTime: "123000", Content: `{"text":"就第二条吧"}`}
-		offer := lark.LarkMessage{MessageID: "om_offer", MessageType: "text", SenderType: "app", SenderID: "another_bot", CreateTime: "122000", Content: `{"text":"QTB-1974 用哪条？\n1. feature/v3.1609_merge\n2. feature/v3.1609_一二期"}`}
+		offer := lark.LarkMessage{MessageID: "om_offer", MessageType: "interactive", SenderType: "app", SenderID: "another_bot", CreateTime: "122000", Content: `{"elements":[[{"tag":"a","text":"QTB-1974","href":"https://example.test/QTB-9999"},{"tag":"text","text":" 用哪条？"}],[{"tag":"text","text":"1. feature/v3.1609_merge"}],[{"tag":"text","text":"2. feature/v3.1609_一二期"}]]}`}
 		api.history = []lark.LarkMessage{api.incoming, offer}
 		call("POST", 409)
 		api.history[1].SenderID = bot.AppID

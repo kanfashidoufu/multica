@@ -268,7 +268,7 @@ func (h *Handler) priorBranchOffer(ctx context.Context, t branchChatTurn, creds 
 	if err != nil || at > ms || ms-at > int64(30*time.Minute/time.Millisecond) || prev.Deleted || prev.UpperMessageID != "" || prev.SenderType != "app" || (prev.SenderID != t.inst.AppID && prev.SenderID != t.inst.BotOpenID) {
 		return ""
 	}
-	text, _ := lark.OwnSelectionText(prev.MessageType, prev.Content)
+	text, _ := lark.PriorBranchOfferText(prev.MessageType, prev.Content)
 	return text
 }
 

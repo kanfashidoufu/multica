@@ -231,7 +231,7 @@ func TestLarkOutcomeReplierAgentArchivedSendsCard(t *testing.T) {
 		AppURL:      "https://multica.test",
 		Logger:      log,
 	})
-	msg := InboundMessage{ChatID: "oc_chat_arch"}
+	msg := InboundMessage{ChatID: "oc_chat_arch", ChatType: ChatTypeP2P}
 	rep.Reply(context.Background(), Installation{}, msg, DispatchResult{Outcome: OutcomeAgentArchived})
 	if len(stub.interactiveOut) != 1 {
 		t.Fatalf("expected one SendInteractiveCard call, got %d", len(stub.interactiveOut))

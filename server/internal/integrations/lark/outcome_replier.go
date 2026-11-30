@@ -158,7 +158,11 @@ func NewLarkOutcomeReplier(cfg OutcomeReplierConfig) OutcomeReplier {
 func (r *LarkOutcomeReplier) Reply(ctx context.Context, inst Installation, msg InboundMessage, res DispatchResult) {
 	switch res.Outcome {
 	case Outcome(engine.OutcomeCommandReply):
-		if err := r.sendChatNotice(ctx, inst, msg, res.CommandReply); err != nil {
+		send := r.sendChatNotice
+		if msg.ChatType == ChatTypeP2P {
+			send = r.sendOutcomeText
+		}
+		if err := send(ctx, inst, msg, res.CommandReply); err != nil {
 			r.log.Warn("lark: verified command reply failed", "installation_id", uuidString(inst.ID), "err", err)
 		}
 	case OutcomeNeedsBinding:
@@ -276,6 +280,14 @@ func isBindingPromptUnavailable(err error) bool {
 // sendIssueOutcome posts either the created confirmation or active-duplicate
 // conflict as plain text, with a link to the relevant issue when configured.
 func (r *LarkOutcomeReplier) sendIssueOutcome(ctx context.Context, inst Installation, msg InboundMessage, res DispatchResult) error {
+	text := issueCreatedText(res, r.appURL)
+	if res.IssueDuplicate {
+		text = issueDuplicateText(res, r.appURL)
+	}
+	return r.sendOutcomeText(ctx, inst, msg, text)
+}
+
+func (r *LarkOutcomeReplier) sendOutcomeText(ctx context.Context, inst Installation, msg InboundMessage, text string) error {
 	if msg.ChatID == "" {
 		return errors.New("missing chat_id")
 	}
@@ -283,16 +295,12 @@ func (r *LarkOutcomeReplier) sendIssueOutcome(ctx context.Context, inst Installa
 	if err != nil {
 		return err
 	}
-	text := issueCreatedText(res, r.appURL)
-	if res.IssueDuplicate {
-		text = issueDuplicateText(res, r.appURL)
-	}
 	// Share the Patcher's classified fallback: a thread reply that
 	// fails because the topic cannot receive it (recalled trigger,
 	// topics disabled, aggregated message) falls back to a chat-level
 	// send so the product result is not lost; transport/5xx/rate-limit
 	// failures stay failures rather than leaking into the group chat.
-	return sendWithReplyFallback(r.log, "send issue outcome text", inboundReplyTarget(msg), func(t ReplyTarget) error {
+	return sendWithReplyFallback(r.log, "send outcome text", inboundReplyTarget(msg), func(t ReplyTarget) error {
 		_, err := r.client.SendTextMessage(ctx, SendTextParams{
 			InstallationID: creds,
 			ChatID:         msg.ChatID,
@@ -377,10 +385,6 @@ func (r *LarkOutcomeReplier) sendChatNotice(ctx context.Context, inst Installati
 		return err
 	}
 	header := r.noticeHeader
-	if msg.ChatType == ChatTypeP2P {
-		_, err := r.client.SendTextMessage(ctx, SendTextParams{InstallationID: creds, ChatID: msg.ChatID, Text: body})
-		return err
-	}
 	if agent, aerr := r.queries.GetAgent(ctx, inst.AgentID); aerr == nil && agent.Name != "" {
 		header = agent.Name
 	}

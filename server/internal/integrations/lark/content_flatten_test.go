@@ -5,6 +5,23 @@ import (
 	"testing"
 )
 
+func TestPriorBranchOfferReadsOnlyDisplayedCardText(t *testing.T) {
+	for _, tc := range []struct{ content, want string }{
+		{`{"title":"ignored","elements":[[{"tag":"a","href":"https://example.org/QTB-99","text":"QTB-1"}],[{"tag":"text","text":"feature/v1 是这条吗？"}]]}`, "QTB-1 feature/v1 是这条吗？"},
+		{`{"elements":[[{"tag":"a","href":"https://example.org/QTB-1"}]]}`, ""},
+		{`{"elements":[[{"tag":"text","text":"QTB-1"},{"tag":"button","text":"feature/v1"}]]}`, ""},
+		{`{"title":"QTB-1 feature/v1","config":{"summary":{"content":"confirm"}}}`, ""},
+	} {
+		got, ok := PriorBranchOfferText("interactive", tc.content)
+		if got != tc.want || ok != (tc.want != "") {
+			t.Fatalf("prior offer = %q, %v; want %q", got, ok, tc.want)
+		}
+		if _, ok := OwnSelectionText("interactive", tc.content); ok {
+			t.Fatal("a received card cannot be the member's own selection")
+		}
+	}
+}
+
 // TestFlattenPostContent_IssueExample pins the exact rich-text `post`
 // example from MUL-2951: a title line, a prose paragraph, and a
 // paragraph mixing a text span with a hyperlink span. The link must

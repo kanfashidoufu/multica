@@ -808,12 +808,17 @@ func TestPatcherThreadReplyMarkdownRoutesToThread(t *testing.T) {
 	}
 }
 
-func TestPatcherPrivateBranchConversationUsesText(t *testing.T) {
-	p, q, api := newTestPatcher(t)
-	task := uuidFromString(t, "ee444444-ee44-ee44-ee44-eeeeeeeeeeee")
-	p.handleEvent(events.Event{Type: protocol.EventChatDone, TaskID: uuidString(task), ChatSessionID: uuidString(q.binding.ChatSessionID), Payload: protocol.ChatDonePayload{Content: "**QTB-1974** 用 `feature/v3.1609_一二期`，是这条吗？"}})
-	if len(api.textSent) != 1 || api.textSent[0].Text != "QTB-1974 用 feature/v3.1609_一二期，是这条吗？" || len(api.mdCardSent) != 0 {
-		t.Fatal("ordinary DM must be a single text bubble", api.textSent)
+func TestPatcherPrivateMarkdownIsNotFlattened(t *testing.T) {
+	for _, body := range []string{"**验证通过**", "用 `feature/v3.1609_一二期` 吗？", "[查看任务](https://multica.test/issues/QTB-1974)", "# 结果\n- 已通过"} {
+		t.Run(body, func(t *testing.T) {
+			p, q, api := newTestPatcher(t)
+			q.binding.ChatType = string(ChatTypeP2P)
+			task := uuidFromString(t, "ee444444-ee44-ee44-ee44-eeeeeeeeeeee")
+			p.handleEvent(events.Event{Type: protocol.EventChatDone, TaskID: uuidString(task), ChatSessionID: uuidString(q.binding.ChatSessionID), Payload: protocol.ChatDonePayload{Content: body}})
+			if len(api.textSent) != 0 || len(api.mdCardSent) != 1 || api.mdCardSent[0].Markdown != body {
+				t.Fatalf("private Markdown was not delivered verbatim: cards=%v text=%v", api.mdCardSent, api.textSent)
+			}
+		})
 	}
 }
 

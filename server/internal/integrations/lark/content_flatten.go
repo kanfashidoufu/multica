@@ -155,21 +155,41 @@ func OwnSelectionText(kind, content string) (string, bool) {
 		if err != nil {
 			return "", false
 		}
-		parts := []string{doc.Title}
-		for _, line := range doc.Content {
-			for _, span := range line {
-				switch span.Tag {
-				case "text", "code_block", "a":
-					parts = append(parts, span.Text)
-				default:
-					return "", false
-				}
-			}
-		}
-		body := strings.TrimSpace(strings.Join(parts, " "))
-		return body, body != ""
+		return visibleSelectionSpans(doc.Title, doc.Content)
 	}
 	return "", false
+}
+
+// PriorBranchOfferText is for a verified bot's preceding reply only. The IM
+// history API returns a rendered card as rows of spans, not the sent card JSON.
+// Buttons, links' destinations and card metadata are never evidence of consent.
+func PriorBranchOfferText(kind, content string) (string, bool) {
+	if kind != "interactive" {
+		return OwnSelectionText(kind, content)
+	}
+	var card struct {
+		Elements [][]larkPostSpan `json:"elements"`
+	}
+	if err := json.Unmarshal([]byte(content), &card); err != nil {
+		return "", false
+	}
+	return visibleSelectionSpans("", card.Elements)
+}
+
+func visibleSelectionSpans(title string, lines [][]larkPostSpan) (string, bool) {
+	parts := []string{title}
+	for _, line := range lines {
+		for _, span := range line {
+			switch span.Tag {
+			case "text", "code_block", "a":
+				parts = append(parts, span.Text)
+			default:
+				return "", false
+			}
+		}
+	}
+	body := strings.TrimSpace(strings.Join(parts, " "))
+	return body, body != ""
 }
 
 // flattenPostContent flattens a received `post` body.content into plain
