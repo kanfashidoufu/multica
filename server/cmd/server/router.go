@@ -707,6 +707,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				// it on the ResolverSet when it can actually deliver, so a
 				// pre-outbound deployment pays no reply-goroutine cost.
 				replier := lark.NewLarkOutcomeReplier(lark.OutcomeReplierConfig{
+					IssueTarget: h.ExpertCreatedIssueTarget,
 					APIClient:   larkClient,
 					BindingSvc:  h.LarkBindingTokens,
 					Credentials: installSvc,
@@ -746,6 +747,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					cs, feishuSession, auditLogger, resolverReplier, typingIndicator, mediaResolver,
 				)
 				feishuResolvers.VerifiedCommand = h.SyndraFeishuCommand
+				feishuResolvers.ResolveIssueReply = h.SyndraFeishuIssueReply
 				channelRouter.Register(channel.TypeFeishu, feishuResolvers)
 				slog.Info("lark inbound pipeline wired", "connector", connectorLabel)
 

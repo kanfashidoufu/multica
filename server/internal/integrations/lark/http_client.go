@@ -399,7 +399,7 @@ func (c *httpAPIClient) SendTextMessage(ctx context.Context, p SendTextParams) (
 	if p.RecipientID != "" && (p.ChatID != "" || p.ReplyTarget.IsSet() || (p.RecipientIDType != "open_id" && p.RecipientIDType != "user_id" && p.RecipientIDType != "union_id")) {
 		return "", errors.New("lark: invalid direct message target")
 	}
-	if p.ChatID == "" && p.RecipientID == "" {
+	if p.ChatID == "" && p.RecipientID == "" && !p.ReplyTarget.IsSet() {
 		return "", errors.New("lark http client: missing chat_id")
 	}
 	if p.Text == "" {
@@ -483,7 +483,7 @@ func (c *httpAPIClient) SendMarkdownCard(ctx context.Context, p SendMarkdownCard
 	if p.RecipientID != "" && (p.ChatID != "" || p.ReplyTarget.IsSet() || (p.RecipientIDType != "open_id" && p.RecipientIDType != "user_id" && p.RecipientIDType != "union_id")) {
 		return "", errors.New("lark: invalid direct message target")
 	}
-	if p.ChatID == "" && p.RecipientID == "" {
+	if p.ChatID == "" && p.RecipientID == "" && !p.ReplyTarget.IsSet() {
 		return "", errors.New("lark http client: missing chat_id")
 	}
 	if p.Markdown == "" {
@@ -497,9 +497,9 @@ func (c *httpAPIClient) SendMarkdownCard(ctx context.Context, p SendMarkdownCard
 	if p.RecipientID != "" {
 		path = "/open-apis/im/v1/messages?receive_id_type=" + p.RecipientIDType
 		body["receive_id"] = p.RecipientID
-		if p.IdempotencyKey != "" {
-			body["uuid"] = p.IdempotencyKey
-		}
+	}
+	if p.IdempotencyKey != "" {
+		body["uuid"] = p.IdempotencyKey
 	}
 	var resp struct {
 		Code int    `json:"code"`
@@ -1422,6 +1422,18 @@ var threadReplyUnsupportedCodes = map[int]struct{}{
 	230071: {}, // the group does not support reply in thread
 	230072: {}, // aggregated messages do not support reply in thread
 	230111: {}, // cannot reply to a self-destructing message
+}
+
+// ThreadFormatUnavailable distinguishes a definitive format rejection from
+// an ambiguous send (including non-2xx responses carrying a Feishu code).
+func ThreadFormatUnavailable(err error) bool {
+	code := larkErrorCode(err)
+	return code == 230071 || code == 230072
+}
+
+func ReplyRootGone(err error) bool {
+	code := larkErrorCode(err)
+	return code == 230011 || code == 230019
 }
 
 // isThreadReplyUnsupported reports whether err carries a Lark business

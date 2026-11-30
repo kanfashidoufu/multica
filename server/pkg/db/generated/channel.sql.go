@@ -1297,8 +1297,11 @@ func (q *Queries) DeleteChannelOutboundCardMessagesBySession(ctx context.Context
 }
 
 const deleteChannelUserBindingsByInstallation = `-- name: DeleteChannelUserBindingsByInstallation :exec
+WITH cleared_expert_topics AS (
+    DELETE FROM local_syndra_feishu_issue_topic WHERE local_syndra_feishu_issue_topic.installation_id=$1
+)
 DELETE FROM channel_user_binding
-WHERE installation_id = $1
+WHERE channel_user_binding.installation_id = $1
 `
 
 // Application-layer integrity (schema has no FK/cascade, MUL-3515 §4): drop
@@ -1315,8 +1318,12 @@ func (q *Queries) DeleteChannelUserBindingsByInstallation(ctx context.Context, i
 }
 
 const deleteChannelUserBindingsByWorkspaceMember = `-- name: DeleteChannelUserBindingsByWorkspaceMember :exec
+WITH cleared_expert_topics AS (
+    DELETE FROM local_syndra_feishu_issue_topic WHERE member_id=$2
+    AND installation_id IN (SELECT ci.id FROM channel_installation ci WHERE ci.workspace_id=$1)
+)
 DELETE FROM channel_user_binding
-WHERE workspace_id = $1 AND multica_user_id = $2
+WHERE channel_user_binding.workspace_id=$1 AND channel_user_binding.multica_user_id=$2
 `
 
 type DeleteChannelUserBindingsByWorkspaceMemberParams struct {
@@ -2683,6 +2690,9 @@ WITH dead AS (
          OR NOT EXISTS (SELECT 1 FROM agent a WHERE a.id = ci.agent_id)
       )
     RETURNING ci.id
+),
+cleared_expert_topics AS (
+    DELETE FROM local_syndra_feishu_issue_topic WHERE installation_id IN (SELECT id FROM dead)
 ),
 cleared_dingtalk_group_presence AS (
     DELETE FROM dingtalk_group_presence WHERE installation_id IN (SELECT id FROM dead)

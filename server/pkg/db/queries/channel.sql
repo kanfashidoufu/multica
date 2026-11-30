@@ -204,6 +204,9 @@ WITH dead AS (
       )
     RETURNING ci.id
 ),
+cleared_expert_topics AS (
+    DELETE FROM local_syndra_feishu_issue_topic WHERE installation_id IN (SELECT id FROM dead)
+),
 cleared_dingtalk_group_presence AS (
     DELETE FROM dingtalk_group_presence WHERE installation_id IN (SELECT id FROM dead)
 ),
@@ -624,8 +627,12 @@ LIMIT 1;
 -- Application-layer integrity (replaces the old member-FK ON DELETE
 -- CASCADE): prune every binding for a user who has been removed from a
 -- workspace, across all installations in that workspace.
+WITH cleared_expert_topics AS (
+    DELETE FROM local_syndra_feishu_issue_topic WHERE member_id=sqlc.arg(multica_user_id)
+    AND installation_id IN (SELECT ci.id FROM channel_installation ci WHERE ci.workspace_id=sqlc.arg(workspace_id))
+)
 DELETE FROM channel_user_binding
-WHERE workspace_id = $1 AND multica_user_id = $2;
+WHERE channel_user_binding.workspace_id=sqlc.arg(workspace_id) AND channel_user_binding.multica_user_id=sqlc.arg(multica_user_id);
 
 -- name: DeleteChannelUserBindingsByInstallation :exec
 -- Application-layer integrity (schema has no FK/cascade, MUL-3515 §4): drop
@@ -636,8 +643,11 @@ WHERE workspace_id = $1 AND multica_user_id = $2;
 -- reused anyway (every Feishu identity lookup is installation_id-scoped, and
 -- FindReusableChannelUserBinding is Slack-only), so removing them just keeps
 -- dead rows from accumulating.
+WITH cleared_expert_topics AS (
+    DELETE FROM local_syndra_feishu_issue_topic WHERE local_syndra_feishu_issue_topic.installation_id=$1
+)
 DELETE FROM channel_user_binding
-WHERE installation_id = $1;
+WHERE channel_user_binding.installation_id = $1;
 
 -- =====================
 -- channel_chat_session_binding

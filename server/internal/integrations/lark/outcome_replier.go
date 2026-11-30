@@ -88,6 +88,7 @@ func NewNoopOutcomeReplier(log *slog.Logger) OutcomeReplier {
 // supervisor goroutines; all dependencies must be goroutine-safe
 // (the standard implementations are).
 type LarkOutcomeReplier struct {
+	issueTarget  func(context.Context, Installation, InboundMessage, DispatchResult) (ReplyTarget, error)
 	client       APIClient
 	bindingSvc   BindingTokenMinter
 	credentials  CredentialsResolver
@@ -106,6 +107,7 @@ type LarkOutcomeReplier struct {
 // binding flow can only log the open_id, not produce a clickable card. The
 // other fields default at construction.
 type OutcomeReplierConfig struct {
+	IssueTarget func(context.Context, Installation, InboundMessage, DispatchResult) (ReplyTarget, error)
 	APIClient   APIClient
 	BindingSvc  BindingTokenMinter
 	Credentials CredentialsResolver
@@ -145,6 +147,7 @@ func NewLarkOutcomeReplier(cfg OutcomeReplierConfig) OutcomeReplier {
 		bindingSvc:   cfg.BindingSvc,
 		credentials:  cfg.Credentials,
 		queries:      cfg.Queries,
+		issueTarget:  cfg.IssueTarget,
 		appURL:       strings.TrimRight(cfg.AppURL, "/"),
 		bindingPath:  bindingPath,
 		noticeHeader: "Multica",
@@ -283,6 +286,27 @@ func (r *LarkOutcomeReplier) sendIssueOutcome(ctx context.Context, inst Installa
 	text := issueCreatedText(res, r.appURL)
 	if res.IssueDuplicate {
 		text = issueDuplicateText(res, r.appURL)
+	}
+	if r.issueTarget != nil {
+		target, err := r.issueTarget(ctx, inst, msg, res)
+		if err != nil {
+			r.log.Warn("lark: issue topic unavailable", "err", err)
+		} else if target.IsSet() {
+			creds, err := r.installationCredentials(inst)
+			if err != nil {
+				return err
+			}
+			send := func(t ReplyTarget) error {
+				_, err := r.client.SendTextMessage(ctx, SendTextParams{InstallationID: creds, ChatID: msg.ChatID, ReplyTarget: t, Text: text})
+				return err
+			}
+			err = send(target)
+			if ThreadFormatUnavailable(err) {
+				target.InThread = false
+				return send(target)
+			}
+			return err
+		}
 	}
 	return r.sendOutcomeText(ctx, inst, msg, text)
 }

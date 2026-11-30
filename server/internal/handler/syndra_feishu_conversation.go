@@ -29,6 +29,14 @@ type branchChatTurn struct {
 	delivery db.ChannelTaskDelivery
 }
 
+func (t branchChatTurn) topicKey() string {
+	var scope struct {
+		Key string `json:"syndra_issue"`
+	}
+	_ = json.Unmarshal(t.delivery.Config, &scope)
+	return scope.Key
+}
+
 var errBranchChat = errors.New("这项操作只适用于负责人本人和修复专家的当前飞书私聊")
 
 // Fence a slow interpretation (including the source-message HTTP read) against
@@ -190,6 +198,12 @@ func branchChatScopeMatches(options []branchChatOption, truncated bool, prefix, 
 }
 
 func (h *Handler) branchChatOptions(ctx context.Context, t branchChatTurn, specific string) ([]branchChatOption, bool, error) {
+	if topic := t.topicKey(); topic != "" {
+		if specific != "" && specific != topic {
+			return nil, false, externalissue.ErrBranchInput
+		}
+		specific = topic
+	}
 	// Bound discovery to the member's own native waits; include consumed
 	// one-shots because a manually closed legacy anchor may still lack a receipt.
 	var ids []pgtype.UUID
@@ -255,7 +269,15 @@ func (h *Handler) priorBranchOffer(ctx context.Context, t branchChatTurn, creds 
 	if err != nil || ms <= 0 {
 		return ""
 	}
-	items, err := h.LarkAPIClient.ListChatMessages(ctx, creds, lark.ListMessagesParams{ChatID: lark.ChatID(t.delivery.ChannelChatID), PageSize: 8, EndTime: ms/1000 + 1})
+	params := lark.ListMessagesParams{ChatID: lark.ChatID(t.delivery.ChannelChatID), PageSize: 8, EndTime: ms/1000 + 1}
+	if t.topicKey() != "" {
+		source := lark.TaskSource(t.delivery)
+		if source == nil || source.ThreadID == "" {
+			return "" // A flat quote cannot prove the preceding offer in a particular topic.
+		}
+		params.ChatID, params.ThreadID = lark.ChatID(source.ChatID), source.ThreadID
+	}
+	items, err := h.LarkAPIClient.ListChatMessages(ctx, creds, params)
 	if err != nil {
 		return ""
 	}
@@ -305,6 +327,10 @@ func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	num, err := strconv.ParseInt(strings.TrimPrefix(in.Issue, t.ws.IssuePrefix+"-"), 10, 32)
+	if topic := t.topicKey(); topic != "" && in.Issue != topic {
+		writeError(w, 409, "当前讨论属于 "+topic+"，请勿在这里确认其他任务")
+		return
+	}
 	if err != nil || num < 1 || service.IssueIdentifier(t.ws.IssuePrefix, int32(num)) != in.Issue {
 		writeError(w, 400, "无法确定原 Bug")
 		return

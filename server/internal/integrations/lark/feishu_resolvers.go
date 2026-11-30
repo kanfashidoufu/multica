@@ -189,7 +189,9 @@ type feishuSessionBinder struct{ session chatSession }
 // binding's config when the binding key is a composite (Lark topic): the real
 // chat id lives here so the outbound path can post back.
 type larkBindingConfig struct {
-	ChatID string `json:"chat_id"`
+	ChatID        string `json:"chat_id"`
+	IssueKey      string `json:"syndra_issue,omitempty"`
+	RootMessageID string `json:"syndra_root,omitempty"`
 }
 
 // larkSessionRouting derives the session-isolation key (stored as
@@ -202,6 +204,10 @@ type larkBindingConfig struct {
 // function so the isolation contract is unit-tested without a DB.
 func larkSessionRouting(msg channel.InboundMessage) (bindingKey string, config []byte) {
 	chatID := msg.Source.ChatID
+	if msg.Source.ChatType == channel.ChatTypeP2P && msg.IssueTopicRoot != "" && msg.IssueTopicKey != "" {
+		cfg, _ := json.Marshal(larkBindingConfig{ChatID: chatID, IssueKey: msg.IssueTopicKey, RootMessageID: msg.IssueTopicRoot})
+		return chatID + ":" + msg.IssueTopicRoot, cfg
+	}
 	if msg.Source.ChatType != channel.ChatTypeGroup || msg.Source.ThreadID == "" {
 		return chatID, nil
 	}

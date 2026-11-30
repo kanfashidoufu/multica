@@ -1624,6 +1624,15 @@ type LocalSyndraBugCompletion struct {
 	AvailableAt pgtype.Timestamptz `json:"available_at"`
 }
 
+type LocalSyndraFeishuIssueTopic struct {
+	InstallationID pgtype.UUID `json:"installation_id"`
+	MemberID       pgtype.UUID `json:"member_id"`
+	IssueID        pgtype.UUID `json:"issue_id"`
+	RecipientType  string      `json:"recipient_type"`
+	RecipientID    string      `json:"recipient_id"`
+	RootMessageID  string      `json:"root_message_id"`
+}
+
 type MaintenanceJob struct {
 	ID             pgtype.UUID        `json:"id"`
 	JobType        string             `json:"job_type"`

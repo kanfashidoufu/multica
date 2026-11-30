@@ -612,6 +612,9 @@ deleted_dingtalk_group_presence AS (
 deleted_dingtalk_bot_identity AS (
     DELETE FROM dingtalk_bot_identity WHERE workspace_id = $1
 ),
+deleted_syndra_topics AS (
+    DELETE FROM local_syndra_feishu_issue_topic WHERE installation_id IN (SELECT ci.id FROM channel_installation ci WHERE ci.workspace_id=$1)
+),
 deleted_channel_installations AS (
     DELETE FROM channel_installation
     WHERE channel_installation.workspace_id = $1

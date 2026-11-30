@@ -409,6 +409,15 @@ func (r *Router) processClaimed(ctx context.Context, set ResolverSet, msg channe
 		}, finalizeMark, nil
 	}
 
+	if set.ResolveIssueReply != nil && msg.ReplyTo != nil && msg.Source.ChatType == channel.ChatTypeP2P {
+		msg.IssueTopicRoot, msg.IssueTopicKey, err = set.ResolveIssueReply(ctx, inst, identity, msg)
+		if err != nil {
+			return Result{}, finalizeRelease, err
+		}
+		if msg.IssueTopicKey != "" && msg.Text != "" {
+			msg.Text = "[" + msg.IssueTopicKey + "]\n" + msg.Text
+		}
+	}
 	if set.VerifiedCommand != nil && !startChat && !msg.ForceFresh && msg.Source.ChatType == channel.ChatTypeP2P {
 		reply, err := set.VerifiedCommand(ctx, inst, identity, msg)
 		if err != nil {

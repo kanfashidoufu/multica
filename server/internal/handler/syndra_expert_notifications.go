@@ -31,7 +31,20 @@ func (c SyndraExpertNotifications) MatchesIssue(ctx context.Context, workspace, 
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
-	return err == nil && externalissue.IsSyndraBug(bug), err
+	if err != nil || externalissue.IsSyndraBug(bug) {
+		return err == nil, err
+	}
+	if bug.AssigneeType.String != "agent" || !bug.AssigneeID.Valid {
+		return false, nil
+	}
+	agent, err := q.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{WorkspaceID: workspace, ID: bug.AssigneeID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return externalissue.IsWorkspaceBugExpert(ctx, q, agent, workspace)
 }
 
 func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.NotificationMessage) error {
@@ -127,10 +140,35 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 	body, issueURL := msg.Body, msg.URL
 	msg.Body, msg.URL = "", ""
 	content, rich := lark.FormatExpertNotification(enterpriseLark.NotificationText(msg), body, issueURL)
-	if rich {
-		_, err = h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Markdown: content, IdempotencyKey: msg.InboxItemID})
-	} else {
-		_, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Text: content, IdempotencyKey: msg.InboxItemID})
+	root, err := h.expertIssueRoot(ctx, selected, creds, user, bug.ID, idType, recipient, msg.IssueIdentifier+" · "+bug.Title)
+	if err != nil {
+		return err
+	}
+	send := func(thread bool) error {
+		target := lark.ReplyTarget{MessageID: root, InThread: thread}
+		if rich {
+			_, err := h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, ReplyTarget: target, Markdown: content, IdempotencyKey: msg.InboxItemID})
+			return err
+		}
+		_, err := h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, ReplyTarget: target, Text: content, IdempotencyKey: msg.InboxItemID})
+		return err
+	}
+	err = send(true)
+	if lark.ThreadFormatUnavailable(err) {
+		err = send(false) // This chat cannot render threads; keep a native quote of the same root.
+	}
+	if lark.ReplyRootGone(err) {
+		// A recalled root cannot receive even a quote. Deliver the notification
+		// to the already verified member and use that message as the new root.
+		var next string
+		if rich {
+			next, err = h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Markdown: content, IdempotencyKey: msg.InboxItemID})
+		} else {
+			next, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Text: content, IdempotencyKey: msg.InboxItemID})
+		}
+		if err == nil && next != "" {
+			_, err = h.DB.Exec(ctx, `UPDATE local_syndra_feishu_issue_topic SET root_message_id=$1 WHERE installation_id=$2 AND member_id=$3 AND issue_id=$4 AND recipient_type=$5 AND recipient_id=$6 AND root_message_id=$7`, next, selected.ID, user, bug.ID, idType, recipient, root)
+		}
 	}
 	return err
 }

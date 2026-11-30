@@ -28,6 +28,7 @@ type recordingBugBot struct {
 	incoming   lark.LarkMessage
 	history    []lark.LarkMessage
 	beforeRead func()
+	replyErr   error
 }
 
 func (b *recordingBugBot) GetMessage(_ context.Context, _ lark.InstallationCredentials, id string) ([]lark.LarkMessage, error) {
@@ -45,6 +46,12 @@ func (b *recordingBugBot) ListChatMessages(context.Context, lark.InstallationCre
 
 func (b *recordingBugBot) SendTextMessage(_ context.Context, p lark.SendTextParams) (string, error) {
 	b.sent = append(b.sent, p)
+	if p.ReplyTarget.InThread && b.replyErr != nil {
+		return "", b.replyErr
+	}
+	if p.RecipientID != "" {
+		return "om_" + p.IdempotencyKey, nil
+	}
 	return "om_fixture", nil
 }
 
@@ -233,7 +240,8 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := api.sent[len(api.sent)-1]
-		if p.RecipientIDType != kind || p.RecipientID != recipient || p.InstallationID.AppID != bot.AppID || p.IdempotencyKey != message.InboxItemID {
+		root := api.sent[len(api.sent)-2]
+		if root.RecipientIDType != kind || root.RecipientID != recipient || p.ReplyTarget.MessageID != "om_"+root.IdempotencyKey || !p.ReplyTarget.InThread || p.InstallationID.AppID != bot.AppID || p.IdempotencyKey != message.InboxItemID {
 			t.Fatalf("unexpected delivery to %s:%s", p.RecipientIDType, p.RecipientID)
 		}
 	}
@@ -242,6 +250,63 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	send("union_id", "on_same_user")
 	f.Insert(t, "channel_user_binding", testutil.Cols{"workspace_id": ws, "channel_type": "feishu", "installation_id": bot.ID, "multica_user_id": testUserID, "channel_user_id": "ou_expert"})
 	send("open_id", "ou_expert")
+	firstRoot := api.sent[len(api.sent)-1].ReplyTarget.MessageID
+	f.Cleanup(t, "DELETE FROM local_syndra_feishu_issue_topic WHERE installation_id=$1", bot.ID)
+	t.Run("separate issues and authenticated replies", func(t *testing.T) {
+		manual := f.Issue(t, "Manual task", testutil.Cols{"assignee_type": "agent", "assignee_id": expert})
+		data := message
+		data.IssueID, data.InboxItemID = manual, uuid.NewString()
+		res := lark.DispatchResult{IssueID: parseUUID(manual), IssueWorkspaceSlug: externalissue.ExpertWorkspace, IssueIdentifier: "QTB-2000"}
+		dm := lark.InboundMessage{MessageID: "om_manual_command", SenderOpenID: "ou_expert", ChatType: lark.ChatTypeP2P}
+		manualTarget, err := n.Handler.ExpertCreatedIssueTarget(ctx, bot, dm, res)
+		if err != nil || manualTarget != (lark.ReplyTarget{MessageID: "om_manual_command", InThread: true}) {
+			t.Fatal(manualTarget, err)
+		}
+		dm.ChatType = lark.ChatTypeGroup
+		dm.MessageID = "om_group_command"
+		groupTarget, err := n.Handler.ExpertCreatedIssueTarget(ctx, bot, dm, res)
+		if err != nil || groupTarget != (lark.ReplyTarget{MessageID: "om_group_command", InThread: true}) {
+			t.Fatal(groupTarget, err)
+		}
+		if err := n.Send(ctx, data); err != nil {
+			t.Fatal(err)
+		}
+		secondRoot := api.sent[len(api.sent)-1].ReplyTarget.MessageID
+		if secondRoot != manualTarget.MessageID || secondRoot == firstRoot {
+			t.Fatal("two tasks shared a root")
+		}
+		source := channel.InboundMessage{Source: channel.Source{ChatType: channel.ChatTypeP2P, ChannelType: channel.TypeFeishu, SenderID: "ou_expert"}, ReplyTo: &channel.ReplyCtx{RootID: firstRoot}}
+		location := engine.ResolvedInstallation{ID: bot.ID, AgentID: parseUUID(expert), WorkspaceID: parseUUID(ws), Active: true}
+		root, key, err := n.Handler.SyndraFeishuIssueReply(ctx, location, engine.ResolvedIdentity{UserID: parseUUID(testUserID)}, source)
+		if err != nil || root != firstRoot || key != "QTB-1974" {
+			t.Fatal(root, key, err)
+		}
+		if root, _, err := n.Handler.SyndraFeishuIssueReply(ctx, location, engine.ResolvedIdentity{UserID: parseUUID(other)}, source); err != nil || root != "" {
+			t.Fatal("reused another member's root", err)
+		}
+		location.Platform = bot
+		quoted := source
+		quoted.ReplyTo = &channel.ReplyCtx{MessageID: "om_progress"}
+		api.incoming = lark.LarkMessage{MessageID: "om_progress", ParentID: firstRoot, SenderID: bot.AppID, SenderType: "app"}
+		root, key, err = n.Handler.SyndraFeishuIssueReply(ctx, location, engine.ResolvedIdentity{UserID: parseUUID(testUserID)}, quoted)
+		if err != nil || root != firstRoot || key != "QTB-1974" {
+			t.Fatal("quoted a progress report lost its task", root, key, err)
+		}
+		before := len(api.sent)
+		api.replyErr = &lark.APIError{Code: 230071}
+		defer func() { api.replyErr = nil }()
+		if err := n.Send(ctx, message); err != nil {
+			t.Fatal(err)
+		}
+		if len(api.sent) != before+2 || api.sent[before+1].ReplyTarget != (lark.ReplyTarget{MessageID: firstRoot}) {
+			t.Fatal("expected quote fallback to same task")
+		}
+		before = len(api.sent)
+		api.replyErr = &lark.APIError{Code: 230020}
+		if err := n.Send(ctx, message); err == nil || len(api.sent) != before+1 {
+			t.Fatal("ambiguous or rate-limited send must not fan out")
+		}
+	})
 	t.Run("QTB-1974 mentioned repair analysis and short receipt", func(t *testing.T) {
 		report, err := os.ReadFile("testdata/qtb-1974-mentioned.md")
 		if err != nil {
@@ -258,7 +323,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			t.Fatalf("report sent as cards=%d, texts=%d", len(api.cards), len(api.sent)-texts)
 		}
 		card := api.cards[0]
-		if card.InstallationID.AppID != bot.AppID || card.RecipientIDType != "open_id" || card.RecipientID != "ou_expert" || card.IdempotencyKey != msg.InboxItemID {
+		if card.InstallationID.AppID != bot.AppID || card.ReplyTarget != (lark.ReplyTarget{MessageID: firstRoot, InThread: true}) || card.IdempotencyKey != msg.InboxItemID {
 			t.Fatal("report changed recipient, sender or idempotency key")
 		}
 		for _, want := range []string{"你在 QTB-1974 中被提及", "当前状态：阻塞", "**分支及远端证据**", "**源码及验证**", "- `DrfPublicBooking.java:591`", "[open-platform](https://example.test/repos/open-platform)", "@负责人", msg.URL} {

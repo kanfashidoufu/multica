@@ -589,7 +589,15 @@ func (p *Patcher) sendChatReply(ctx context.Context, creds InstallationCredentia
 	if markdown {
 		op = "send markdown card"
 	}
-	if err := sendWithReplyFallback(p.cfg.Logger, op, target, send); err != nil {
+	if root := expertReplyRoot(binding); root != "" {
+		err := send(target)
+		if ThreadFormatUnavailable(err) {
+			err = send(ReplyTarget{MessageID: root})
+		}
+		if err != nil {
+			return err
+		}
+	} else if err := sendWithReplyFallback(p.cfg.Logger, op, target, send); err != nil {
 		return err
 	}
 	if markdown && p.objects != nil && p.media != nil {
@@ -686,12 +694,23 @@ func topicSendWithoutTrigger(b ChatSessionBinding) bool {
 	return isTopicIsolated(b) && !hasTrigger
 }
 
+func expertReplyRoot(binding ChatSessionBinding) string {
+	var cfg larkBindingConfig
+	if ChatType(binding.ChatType) == ChatTypeP2P && len(binding.Config) > 0 && json.Unmarshal(binding.Config, &cfg) == nil && cfg.IssueKey != "" {
+		return cfg.RootMessageID
+	}
+	return ""
+}
+
 func threadReplyTarget(binding ChatSessionBinding) ReplyTarget {
 	if !binding.LastMessageID.Valid || binding.LastMessageID.String == "" {
 		return ReplyTarget{}
 	}
 	if binding.LastThreadID.Valid && binding.LastThreadID.String != "" {
 		return ReplyTarget{MessageID: binding.LastMessageID.String, InThread: true}
+	}
+	if root := expertReplyRoot(binding); root != "" {
+		return ReplyTarget{MessageID: root, InThread: true}
 	}
 	if ChatType(binding.ChatType) != ChatTypeGroup {
 		return ReplyTarget{}

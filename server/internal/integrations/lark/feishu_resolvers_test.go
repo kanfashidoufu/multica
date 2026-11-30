@@ -3,6 +3,7 @@ package lark
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -102,6 +103,22 @@ func TestFeishuSessionBinder_TopicMessageIsolatesByThread(t *testing.T) {
 	var cfg larkBindingConfig
 	if err := json.Unmarshal(got.BindingConfig, &cfg); err != nil || cfg.ChatID != "oc_chat" {
 		t.Errorf("BindingConfig must carry the real chat id, got %q (err=%v)", got.BindingConfig, err)
+	}
+}
+
+func TestVerifiedExpertDMTopicIsIsolated(t *testing.T) {
+	msg := channel.InboundMessage{Source: channel.Source{ChatID: "oc_dm", ChatType: channel.ChatTypeP2P, ThreadID: "omt_provider"}}
+	if key, _ := larkSessionRouting(msg); key != "oc_dm" {
+		t.Fatal(key)
+	}
+	msg.IssueTopicRoot, msg.IssueTopicKey = "om_issue_a", "QTB-1"
+	key, config := larkSessionRouting(msg)
+	if key != "oc_dm:om_issue_a" || !strings.Contains(string(config), "QTB-1") {
+		t.Fatal(key, string(config))
+	}
+	msg.IssueTopicRoot = "om_issue_b"
+	if next, _ := larkSessionRouting(msg); next == key {
+		t.Fatal("two issue topics share a transcript")
 	}
 }
 

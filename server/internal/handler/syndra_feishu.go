@@ -59,6 +59,9 @@ func (h *Handler) SyndraFeishuCommand(ctx context.Context, inst engine.ResolvedI
 	if (len(p) != 3 && len(p) != 4) || !strings.HasPrefix(p[1], ws.IssuePrefix+"-") || !externalissue.ValidBranch(p[len(p)-1]) {
 		return "", nil // Not the precise shortcut: let the expert interpret the conversation.
 	}
+	if msg.IssueTopicKey != "" && p[1] != msg.IssueTopicKey {
+		return "这里是 " + msg.IssueTopicKey + " 的讨论，请到对应任务下确认分支。", nil
+	}
 	number, err := strconv.ParseInt(strings.TrimPrefix(p[1], ws.IssuePrefix+"-"), 10, 32)
 	if err != nil || number < 1 || msg.MessageID == "" {
 		return "", nil

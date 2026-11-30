@@ -136,6 +136,9 @@ type ReplyCtx struct {
 // fields. Per the boundary rule (MUL-3515 §2) the struct holds only
 // cross-platform-true fields; everything platform-specific lives in Raw.
 type InboundMessage struct {
+	// Set only after authenticating the sender and resolving a stored issue anchor.
+	IssueTopicRoot string `json:"-"`
+	IssueTopicKey  string `json:"-"`
 	// EventID is the platform's delivery/event identifier and MessageID
 	// is the platform's message identifier. Together they back the
 	// idempotency layer: a platform may redeliver the same event on
