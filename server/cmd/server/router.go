@@ -2367,6 +2367,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Delete("/labels/{labelId}", h.DetachLabel)
 					r.Get("/metadata", h.ListIssueMetadata)
 					r.Post("/syndra-branch", h.ResolveSyndraBranch)
+					r.Post("/syndra-gitee-pr", h.SyndraGiteePR)
 					r.With(handler.ProtectSyndraBranchReceipt).Put("/metadata/{key}", h.SetIssueMetadataKey)
 					r.With(handler.ProtectSyndraBranchReceipt).Delete("/metadata/{key}", h.DeleteIssueMetadataKey)
 					r.Put("/properties/{propertyId}", h.SetIssueProperty)

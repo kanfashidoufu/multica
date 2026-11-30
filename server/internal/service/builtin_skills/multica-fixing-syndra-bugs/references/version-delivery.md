@@ -18,6 +18,33 @@ means missing/stale CI evidence. Null checks are not green. Fetch authoritative
 provider state when the link/snapshot is unavailable or stale; document a
 missing Multica link instead of assuming the PR does not exist.
 
+For a registered Gitee SSH checkout, use the bundled helper after local
+validation and pushing the task branch, once per affected repository:
+
+```bash
+python3 <skill-dir>/scripts/gitee-pr.py ensure <issue-key> <checkout> <confirmed-base> <task-branch> <tested-sha> "<issue-key>: <summary>" <body-file>
+```
+
+It finds an exact existing PR or creates one through Gitee V5. Record the returned
+canonical URL in the issue; Multica's GitHub PR projection is not a Gitee lookup.
+The task branch must contain its issue key. Multica checks the live issue run,
+workspace repo, current assignee and confirmed base; the local daemon uses the
+runtime service user's existing authenticated Gitee CLI or already configured
+Gitee API identity. Never read personal credential files or send tokens in chat.
+SSH authentication alone is not PR API authorization. On an old daemon, request
+a daemon upgrade; on an actual Gitee denial, ask the runtime administrator to
+verify that account's noninteractive access to that repository. Do not
+recreate code or an empty PR for a head already integrated.
+
+The `gh` commands below are GitHub-only. For Gitee, inspect the required pipeline
+and reviews in Gitee or the repository's configured CI, matched to the tested SHA.
+The helper does not approve, merge, or attest CI. Follow the provider's protected
+merge process, then verify the destination:
+
+```bash
+python3 <skill-dir>/scripts/gitee-pr.py proof <issue-key> <checkout> <confirmed-base> <gitee-pr-url> <tested-sha>
+```
+
 For GitHub, verify the repository and PR base/head, and link the issue through
 the title. Always pass an explicit PR and repository context; do not rely on a
 user's current `gh` repository selection.

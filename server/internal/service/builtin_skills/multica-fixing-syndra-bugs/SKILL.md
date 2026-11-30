@@ -2,7 +2,7 @@
 name: multica-fixing-syndra-bugs
 description: "Handle Feishu DMs to the Bug expert about choosing a repair branch, and deliver enrolled Syndra fixes to the verified version/test branches."
 user-invocable: false
-allowed-tools: Bash(multica *), Bash(git *), Bash(gh *), Bash(bash *)
+allowed-tools: Bash(multica *), Bash(git *), Bash(gh *), Bash(bash *), Bash(python3 *)
 ---
 
 # Deliver Syndra bug fixes to version and test branches
@@ -111,6 +111,7 @@ snapshot into the confirmed version branch and push it, then set the issue to
 the failed checks, version branch commit and the exact action needed from the
 current human assignee; preserve the task branch and checkout for continuation.
 
+For gitee.com use the Gitee helper in the delivery reference, not GitHub CLI.
 For GitHub, run the bundled verifier after the provider reports a completed
 merge, using the recorded validated PR head:
 

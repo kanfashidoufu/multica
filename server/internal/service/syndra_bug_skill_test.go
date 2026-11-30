@@ -370,6 +370,54 @@ func TestSyndraSkillResourcesAreReachable(t *testing.T) {
 	}
 }
 
+func TestSyndraGiteeHelperUsesOnlyActiveLocalDaemon(t *testing.T) {
+	script := syndraSkillScript(t, "gitee-pr.py")
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 required")
+	}
+	dir := t.TempDir()
+	sha := strings.Repeat("a", 40)
+	fakeGit := "#!/bin/sh\ncase \"$3\" in remote) echo git@gitee.com:example/work.git;; rev-parse) echo " + sha + ";; merge-base) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;; check-ref-format|fetch) exit 0;; *) exit 1;; esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(fakeGit), 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := filepath.Join(dir, "pr.md")
+	if err := os.WriteFile(body, []byte("verified"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var p map[string]any
+		if r.URL.Path != "/repo/syndra-gitee-pr" || r.Header.Get("Authorization") != "Bearer mat_this_turn" || json.NewDecoder(r.Body).Decode(&p) != nil || p["repo"] != "example/work" || p["base"] != "v3_整合" || p["head"] != "bug/QTB-1980-fix" || p["sha"] != sha || p["body"] != "verified" {
+			t.Error("wrong repair request")
+		}
+		json.NewEncoder(w).Encode(map[string]string{"url": "https://gitee.com/example/work/pulls/7", "state": "open", "head_sha": sha})
+	}))
+	defer srv.Close()
+	t.Setenv("PATH", dir)
+	t.Setenv("MULTICA_DAEMON_PORT", strings.TrimPrefix(srv.URL, "http://127.0.0.1:"))
+	overlay := filepath.Join(dir, "turn.json")
+	t.Setenv(agent.TaskEnvFileEnv, overlay)
+	t.Setenv("MULTICA_TOKEN", "mat_stale")
+	if err := agent.WriteTaskEnvFile(overlay, map[string]string{"MULTICA_TOKEN": "mat_this_turn"}); err != nil {
+		t.Fatal(err)
+	}
+	run := func() ([]byte, error) {
+		return exec.Command(python, script, "ensure", "QTB-1980", dir, "v3_整合", "bug/QTB-1980-fix", sha, "fix", body).CombinedOutput()
+	}
+	if b, err := run(); err != nil || strings.TrimSpace(string(b)) != "https://gitee.com/example/work/pulls/7" {
+		t.Fatalf("%v %s", err, b)
+	}
+	if err := agent.ClearTaskEnvFile(overlay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(); err == nil || calls != 1 {
+		t.Fatal("inactive turn used host authorization")
+	}
+}
+
 func TestSyndraSkillRequiresVersionThenTestPromotionAndFailureHandoff(t *testing.T) {
 	skill, ok := findSkill(t, "multica-fixing-syndra-bugs")
 	if !ok {

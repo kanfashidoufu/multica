@@ -100,6 +100,21 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	if r := resolve("backend", ""); r["state"] != "personal_default" || r["branch"] != "feature/v3.1609_一二期" {
 		t.Fatal(r)
 	}
+	t.Run("Gitee broker allows only the assigned run and confirmed repository base", func(t *testing.T) {
+		f.Exec(t, `UPDATE workspace SET repos='[{"url":"git@gitee.com:example/backend.git"}]' WHERE id=$1`, ws)
+		call := func(source, issue, repo, base string, want int) {
+			body := map[string]any{"issue": "QTB-1974", "operation": "ensure", "repo": repo, "base": base, "head": "bug/QTB-1974-fix", "sha": strings.Repeat("a", 40), "title": "fix"}
+			req := withURLParam(newRequestAs(testUserID, "POST", "/", body), "id", issue)
+			testutil.WithHeaders(req, "X-Workspace-ID", ws, "X-Actor-Source", source, "X-Agent-ID", expert, "X-Task-ID", task)
+			testutil.Call(t, testHandler.SyndraGiteePR, req).Want(want)
+		}
+		base := "feature/v3.1609_一二期"
+		call("session", bug, "example/backend", base, 403)
+		call("task_token", first["confirmation_issue_id"].(string), "example/backend", base, 403)
+		call("task_token", bug, "example/unregistered", base, 403)
+		call("task_token", bug, "example/backend", "wrong", 409)
+		call("task_token", bug, "example/backend", base, 200)
+	})
 
 	inst := engine.ResolvedInstallation{WorkspaceID: parseUUID(ws), ID: parseUUID(uuid.NewString()), AgentID: parseUUID(expert), Active: true}
 	msg := channel.InboundMessage{MessageID: "om_fixture", Source: channel.Source{ChatType: channel.ChatTypeP2P, ChannelType: channel.TypeFeishu}, Type: channel.MsgTypeText, CommandText: "确认分支 QTB-1974 gitee.com/example/web feature/v3.1609_merge"}

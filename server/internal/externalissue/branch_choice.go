@@ -137,6 +137,16 @@ func (s BranchScope) origin() pgtype.UUID {
 
 func (s BranchScope) Marker() string { return "[syndra-branch:" + util.UUIDToString(s.origin()) + "]" }
 
+// ExistingTicket reads an already established branch scope without creating or waking an issue.
+func (s BranchScope) ExistingTicket(ctx context.Context, q *db.Queries, ws pgtype.UUID) (db.Issue, error) {
+	return q.GetIssueByOrigin(ctx, db.GetIssueByOriginParams{WorkspaceID: ws, OriginType: pgtype.Text{String: OriginType, Valid: true}, OriginID: s.origin()})
+}
+
+func (s BranchScope) MatchesRepoURL(raw string) bool {
+	key, err := canonicalBranchRepo(raw)
+	return err == nil && key == s.Repo
+}
+
 var repoPath = regexp.MustCompile(`^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$`)
 
 func canonicalBranchRepo(raw string) (string, error) {

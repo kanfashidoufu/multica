@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,6 +15,18 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
+
+func (h *Handler) syndraIssueBranchOverride(ctx context.Context, bug db.Issue, scope externalissue.BranchScope) (string, string, error) {
+	var text, id string
+	err := h.DB.QueryRow(ctx, `SELECT c.content,c.id::text FROM comment c JOIN comment p
+		ON p.id=c.parent_id AND p.workspace_id=c.workspace_id AND p.issue_id=c.issue_id
+		WHERE c.workspace_id=$1 AND c.issue_id=$2 AND c.author_type='member' AND c.author_id=$3
+		AND c.deleted_at IS NULL AND p.deleted_at IS NULL AND p.author_type='agent'
+		AND strpos(chr(10)||p.content||chr(10),chr(10)||$4||chr(10))>0
+		AND p.content NOT LIKE '%[syndra-branch:%[syndra-branch:%' AND c.content LIKE '仅本单 %'
+		ORDER BY c.created_at DESC,c.id DESC LIMIT 1`, bug.WorkspaceID, bug.ID, scope.Member, scope.Marker()).Scan(&text, &id)
+	return strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(text, "仅本单 ")), `\_`, "_"), id, err
+}
 
 func branchError(w http.ResponseWriter, err error) {
 	if errors.Is(err, externalissue.ErrBranchInput) {
@@ -100,17 +113,9 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 	result := map[string]any{"scope": scope, "marker": scope.Marker()}
 	// Only a member reply in this bug's current scope is an override. The
 	// parent binds the compact human reply to the repo/version on that turn.
-	var text, id string
-	err = h.DB.QueryRow(ctx, `SELECT c.content,c.id::text FROM comment c JOIN comment p
-		ON p.id=c.parent_id AND p.workspace_id=c.workspace_id AND p.issue_id=c.issue_id
-		WHERE c.workspace_id=$1 AND c.issue_id=$2 AND c.author_type='member' AND c.author_id=$3
-		AND c.deleted_at IS NULL AND p.deleted_at IS NULL AND p.author_type='agent'
-		AND strpos(chr(10)||p.content||chr(10),chr(10)||$4||chr(10))>0
-		AND p.content NOT LIKE '%[syndra-branch:%[syndra-branch:%' AND c.content LIKE '仅本单 %'
-		ORDER BY c.created_at DESC,c.id DESC LIMIT 1`, bug.WorkspaceID, bug.ID, scope.Member, scope.Marker()).Scan(&text, &id)
+	branchOverride, id, err := h.syndraIssueBranchOverride(ctx, bug, scope)
 	if err == nil {
-		branch := strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(text, "仅本单 ")), `\_`, "_")
-		if !externalissue.ValidBranch(branch) {
+		if !externalissue.ValidBranch(branchOverride) {
 			writeError(w, 409, "invalid per-issue branch; ask the current assignee to correct it")
 			return
 		}
@@ -118,7 +123,7 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 			branchError(w, err)
 			return
 		}
-		result["state"], result["branch"], result["decision_comment_id"] = "issue_override", branch, id
+		result["state"], result["branch"], result["decision_comment_id"] = "issue_override", branchOverride, id
 		writeJSON(w, 200, result)
 		return
 	}
