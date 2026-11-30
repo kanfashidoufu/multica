@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/multica-ai/multica/server/pkg/agent"
 )
 
 func TestSyndraFeishuBranchSkillHelper(t *testing.T) {
@@ -32,6 +34,7 @@ func TestSyndraFeishuBranchSkillHelper(t *testing.T) {
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 	t.Setenv("MULTICA_TOKEN", "mat_test_fixture")
+	t.Setenv(agent.TaskEnvFileEnv, "")
 	t.Setenv("MULTICA_SERVER_URL", srv.URL)
 	for _, args := range [][]string{{"options"}, {"replace", "QTB-1974", "example.org/team/repo", "feature/v3_一二期", "一二期"}} {
 		c := exec.Command("bash", append([]string{script}, args...)...)
@@ -43,6 +46,85 @@ func TestSyndraFeishuBranchSkillHelper(t *testing.T) {
 	if err := exec.Command("bash", script, "options").Run(); err == nil {
 		t.Fatal("accepted non-task credentials")
 	}
+}
+
+func TestSyndraFeishuBranchHelperUsesOnlyActiveTurn(t *testing.T) {
+	script := syndraSkillScript(t, "feishu-branch.sh")
+	headers := make(chan string, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/issues/syndra-feishu-branches" {
+			t.Error("unexpected endpoint")
+		}
+		headers <- r.Header.Get("Authorization")
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	overlay := filepath.Join(dir, "task-env.json")
+	turn := map[string]string{"MULTICA_TOKEN": "mat_first_fixture", "MULTICA_TASK_ID": "first", "MULTICA_SERVER_URL": srv.URL}
+	pooled := agent.PreparePooledChildEnv(turn, overlay, dir)
+	if _, ok := pooled["MULTICA_TOKEN"]; ok {
+		t.Fatal("invalid fixture: pooled shell must not inherit the bearer")
+	}
+	run := func(want string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("bash", append([]string{script}, args...)...)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir}
+		for k, v := range pooled {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+		out, err := cmd.CombinedOutput()
+		if strings.Contains(string(out), "mat_") || strings.Contains(string(out), "mul_") {
+			t.Fatal("credential leaked to helper output")
+		}
+		if want == "" {
+			if err == nil {
+				t.Fatal("invalid task credential accepted")
+			}
+			select {
+			case <-headers:
+				t.Fatal("request made with unavailable task credential")
+			default:
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("valid pooled turn rejected: %v: %s", err, out)
+		}
+		if string(out) != `{"ok":true}` {
+			t.Fatal("unexpected response")
+		}
+		select {
+		case auth := <-headers:
+			if auth != "Bearer "+want {
+				t.Fatal("wrong turn authenticated")
+			}
+		default:
+			t.Fatal("missing request")
+		}
+	}
+	if err := agent.WriteTaskEnvFile(overlay, turn); err != nil {
+		t.Fatal(err)
+	}
+	run("mat_first_fixture", "options", "QTB-1974")
+	turn["MULTICA_TOKEN"], turn["MULTICA_TASK_ID"] = "mat_second_fixture", "second"
+	if err := agent.WriteTaskEnvFile(overlay, turn); err != nil {
+		t.Fatal(err)
+	}
+	pooled["MULTICA_TOKEN"] = "mat_stale_fixture"
+	run("mat_second_fixture", "choose", "QTB-1974", "example.org/repo", "feature/v3_一二期", "一二期")
+	if err := agent.ClearTaskEnvFile(overlay); err != nil {
+		t.Fatal(err)
+	}
+	run("", "options")
+	for _, data := range []string{`not json`, `{"active":"true","env":{"MULTICA_TOKEN":"mat_wrong_fixture"}}`, `{"active":true,"env":{"MULTICA_TOKEN":"mul_personal_fixture"}}`, `{"active":true,"env":{"MULTICA_TOKEN":"mat_fixture\nX-Extra: invalid"}}`, `{"active":true,"env":{}}`} {
+		if err := os.WriteFile(overlay, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		run("", "options")
+	}
+	pooled[agent.TaskEnvFileEnv] = filepath.Join(dir, "missing")
+	run("", "options")
 }
 
 func syndraSkillScript(t *testing.T, name string) string {
