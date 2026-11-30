@@ -124,6 +124,13 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 	if err != nil {
 		return err
 	}
-	_, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Text: enterpriseLark.NotificationText(msg), IdempotencyKey: msg.InboxItemID})
+	body, issueURL := msg.Body, msg.URL
+	msg.Body, msg.URL = "", ""
+	content, rich := lark.FormatExpertNotification(enterpriseLark.NotificationText(msg), body, issueURL)
+	if rich {
+		_, err = h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Markdown: content, IdempotencyKey: msg.InboxItemID})
+	} else {
+		_, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Text: content, IdempotencyKey: msg.InboxItemID})
+	}
 	return err
 }

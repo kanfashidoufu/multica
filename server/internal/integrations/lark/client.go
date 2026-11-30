@@ -321,6 +321,8 @@ type SendTextParams struct {
 type SendMarkdownCardParams struct {
 	InstallationID InstallationCredentials
 	ChatID         ChatID
+	// Proactive notifications may address the member directly, without a chat.
+	RecipientID, RecipientIDType, IdempotencyKey string
 	// Markdown is the body. Lark schema-2.0 markdown supports GFM-ish:
 	// **bold**, *italic*, `inline code`, fenced code blocks, headings,
 	// ordered + unordered lists, links, tables, blockquotes, separators.

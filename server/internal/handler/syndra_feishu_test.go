@@ -24,6 +24,7 @@ import (
 type recordingBugBot struct {
 	lark.APIClient
 	sent       []lark.SendTextParams
+	cards      []lark.SendMarkdownCardParams
 	incoming   lark.LarkMessage
 	history    []lark.LarkMessage
 	beforeRead func()
@@ -45,6 +46,11 @@ func (b *recordingBugBot) ListChatMessages(context.Context, lark.InstallationCre
 func (b *recordingBugBot) SendTextMessage(_ context.Context, p lark.SendTextParams) (string, error) {
 	b.sent = append(b.sent, p)
 	return "om_fixture", nil
+}
+
+func (b *recordingBugBot) SendMarkdownCard(_ context.Context, p lark.SendMarkdownCardParams) (string, error) {
+	b.cards = append(b.cards, p)
+	return "om_card", nil
 }
 
 func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
@@ -221,6 +227,42 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	send("union_id", "on_same_user")
 	f.Insert(t, "channel_user_binding", testutil.Cols{"workspace_id": ws, "channel_type": "feishu", "installation_id": bot.ID, "multica_user_id": testUserID, "channel_user_id": "ou_expert"})
 	send("open_id", "ou_expert")
+	t.Run("QTB-1974 mentioned repair analysis and short receipt", func(t *testing.T) {
+		report, err := os.ReadFile("testdata/qtb-1974-mentioned.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := message
+		msg.Type, msg.IssueStatus, msg.URL = "mentioned", "blocked", "https://multica.test/qtb-fe/issues/QTB-1974"
+		msg.Body = string(report)
+		texts := len(api.sent)
+		if err := n.Send(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+		if len(api.cards) != 1 || len(api.sent) != texts {
+			t.Fatalf("report sent as cards=%d, texts=%d", len(api.cards), len(api.sent)-texts)
+		}
+		card := api.cards[0]
+		if card.InstallationID.AppID != bot.AppID || card.RecipientIDType != "open_id" || card.RecipientID != "ou_expert" || card.IdempotencyKey != msg.InboxItemID {
+			t.Fatal("report changed recipient, sender or idempotency key")
+		}
+		for _, want := range []string{"你在 QTB-1974 中被提及", "当前状态：阻塞", "**分支及远端证据**", "**源码及验证**", "- `DrfPublicBooking.java:591`", "[open-platform](https://example.test/repos/open-platform)", "@负责人", msg.URL} {
+			if !strings.Contains(card.Markdown, want) {
+				t.Errorf("missing %q in report", want)
+			}
+		}
+		if strings.Contains(card.Markdown, "mention://") || strings.Contains(card.Markdown, "[syndra-branch:") {
+			t.Error("internal metadata leaked")
+		}
+		msg.Body = "[@负责人](mention://member/00000000-0000-4000-8000-000000000001) 已记录分支，继续修复。"
+		msg.InboxItemID = uuid.NewString()
+		if err := n.Send(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+		if len(api.sent) != texts+1 || len(api.cards) != 1 || !strings.Contains(api.sent[texts].Text, "@负责人 已记录分支，继续修复。") || !strings.Contains(api.sent[texts].Text, msg.URL) {
+			t.Fatal("short receipt must remain a single text bubble with its issue URL")
+		}
+	})
 	t.Run("actual private chat task interprets a natural selection", func(t *testing.T) {
 		// Prepare a live wait owned by this member, not by the chat task.
 		pending := resolve("open-platform", "")

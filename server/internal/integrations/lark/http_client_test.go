@@ -601,6 +601,34 @@ func TestHTTPClient_SendTextMessage_DirectRecipient(t *testing.T) {
 	}
 }
 
+func TestHTTPClient_SendMarkdownCard_DirectRecipient(t *testing.T) {
+	const report = "**分支及远端证据**\n\n- `feature/v3.1609`"
+	for _, idType := range []string{"open_id", "user_id", "union_id"} {
+		t.Run(idType, func(t *testing.T) {
+			fake := newLarkFake(t)
+			fake.stubToken("tok_expert", 7200)
+			fake.stubSend(map[string]any{"code": 0, "data": map[string]string{"message_id": "om_direct"}}, func(r *http.Request, b map[string]string) {
+				if r.URL.Path != "/open-apis/im/v1/messages" || r.URL.Query().Get("receive_id_type") != idType || b["receive_id"] != "fixture" || b["uuid"] != "item-1" || b["msg_type"] != "interactive" {
+					t.Error("wrong direct Markdown envelope")
+				}
+				var card struct {
+					Schema string
+					Body   struct {
+						Elements []struct{ Tag, Content string }
+					}
+				}
+				if err := json.Unmarshal([]byte(b["content"]), &card); err != nil || card.Schema != "2.0" || len(card.Body.Elements) != 1 || card.Body.Elements[0].Tag != "markdown" || card.Body.Elements[0].Content != report {
+					t.Error("report not delivered as a Markdown element")
+				}
+			})
+			_, err := newTestClient(fake, time.Now).SendMarkdownCard(t.Context(), SendMarkdownCardParams{InstallationID: testCreds(), RecipientID: "fixture", RecipientIDType: idType, IdempotencyKey: "item-1", Markdown: report})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestHTTPClient_SendTextMessage_HappyPath(t *testing.T) {
 	fake := newLarkFake(t)
 	fake.stubToken("tok_text", 7200)

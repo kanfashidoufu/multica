@@ -82,6 +82,8 @@ La première ligne devient le titre et le reste la description. Envoyer `/issue`
 
 Les notifications de l’expert s’ajoutent aux notifications existantes. En privé, indiquez à l’expert la branche voulue avec vos propres mots. Il vérifie vos bugs en attente et pose une question si la cible est ambiguë. Le raccourci `确认分支 <identifiant> [dépôt] <branche>` accepte aussi un identifiant sous forme de lien et un nom court de dépôt non ambigu. Le bug reprend après confirmation. Les confirmations de branche courtes sont envoyées en texte simple. Les réponses en Markdown conservent leur mise en forme, notamment les liens, les listes et le code en ligne.
 
+Les rapports de correction envoyés par l’expert conservent aussi leur mise en forme Markdown, même lorsqu’une mention déclenche la notification. Les accusés de réception courts restent en texte simple.
+
 ## Images et fichiers produits par l’agent
 
 Lorsque l’envoi de pièces jointes est activé, le texte et les images prises en charge d’une réponse apparaissent dans un même message Feishu. Les images mettent ce message à jour une fois importées ; les fichiers arrivent séparément dans la même conversation. Une réponse composée uniquement d’images peut utiliser un message image. La limite est de 10 Mo par image ; les formats non pris en charge, les images plus grandes ou explicitement refusées sont envoyés comme fichiers, dans la limite de 30 Mo. Le stockage objet et l’autorisation d’importer des ressources de l’application sont nécessaires. En cas d’échec ou de livraison incertaine, les pièces jointes restent disponibles dans la réponse Multica. Vérifiez la conversation avant de demander un nouvel envoi.

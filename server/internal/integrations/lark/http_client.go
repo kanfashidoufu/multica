@@ -480,7 +480,10 @@ func markdownCardJSON(markdown, summary string) (string, error) {
 // highlighting), no tables, no heading sizes. Schema-2.0's
 // `markdown` tag is closer to GFM.
 func (c *httpAPIClient) SendMarkdownCard(ctx context.Context, p SendMarkdownCardParams) (string, error) {
-	if p.ChatID == "" {
+	if p.RecipientID != "" && (p.ChatID != "" || p.ReplyTarget.IsSet() || (p.RecipientIDType != "open_id" && p.RecipientIDType != "user_id" && p.RecipientIDType != "union_id")) {
+		return "", errors.New("lark: invalid direct message target")
+	}
+	if p.ChatID == "" && p.RecipientID == "" {
 		return "", errors.New("lark http client: missing chat_id")
 	}
 	if p.Markdown == "" {
@@ -491,6 +494,13 @@ func (c *httpAPIClient) SendMarkdownCard(ctx context.Context, p SendMarkdownCard
 		return "", err
 	}
 	path, body := outboundMessageRequest(p.ChatID, "interactive", content, p.ReplyTarget)
+	if p.RecipientID != "" {
+		path = "/open-apis/im/v1/messages?receive_id_type=" + p.RecipientIDType
+		body["receive_id"] = p.RecipientID
+		if p.IdempotencyKey != "" {
+			body["uuid"] = p.IdempotencyKey
+		}
+	}
 	var resp struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
