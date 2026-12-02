@@ -583,7 +583,7 @@ func (i *Importer) stampRequirementIssue(ctx context.Context, issue db.Issue, pa
 		"description_changed", textString(issue.Description) != textString(updated.Description),
 	)
 	if publishUpdate {
-		i.publishExternalIssueUpdated(ctx, issue, updated, "external_requirement_sync")
+		i.publishExternalIssueUpdated(ctx, issue, updated, "external_requirement_sync", nil)
 	}
 	i.publishIssueMetadataChanged(updated, "external_requirement_sync")
 	return updated, nil

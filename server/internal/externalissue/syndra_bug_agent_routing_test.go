@@ -158,7 +158,7 @@ func TestBugAutomationImportPilotAndRepeatedSync(t *testing.T) {
 			}
 			// The importer found the row before the agent blocked it. The update
 			// must use the locked current state rather than that old snapshot.
-			previous, mirrored, err := importer.updateBugSyncMirror(ctx, issue, bugDeveloperAssignment{Reviewer: db.Member{UserID: pilot.User.ID}}, issue.Title, "source", bugSyncState{status: "done"}, issue.Priority, map[string]any{"external_source": "syndra"})
+			previous, mirrored, _, err := importer.updateBugSyncMirror(ctx, issue, bugDeveloperAssignment{Reviewer: db.Member{UserID: pilot.User.ID}}, issue.Title, "source", bugSyncState{status: "done"}, issue.Priority, map[string]any{"external_source": "syndra"})
 			if err != nil || previous.Status != "blocked" || mirrored.Status != "blocked" {
 				t.Fatalf("stale snapshot overwrote agent state: %s %s %v", previous.Status, mirrored.Status, err)
 			}

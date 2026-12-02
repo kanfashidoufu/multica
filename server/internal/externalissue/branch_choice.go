@@ -266,7 +266,7 @@ func (i *Importer) BranchTicket(ctx context.Context, bug db.Issue, s BranchScope
 	if err != nil {
 		return db.Issue{}, err
 	}
-	i.notifyAssignee(ctx, res.Issue, member)
+	i.notifyAssignee(ctx, res.Issue, member, false)
 	return res.Issue, nil
 }
 

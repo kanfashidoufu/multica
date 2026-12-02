@@ -333,6 +333,24 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			t.Fatal("ambiguous or rate-limited send must not fan out")
 		}
 	})
+	t.Run("reopen notice in existing topic contains only the change", func(t *testing.T) {
+		msg := message
+		msg.Body = ""
+		msg.IssueStatus = "todo"
+		msg.Title = "原话题已有的长标题"
+		msg.URL = "https://example.test/issues/QTB-1974"
+		msg.Details, _ = json.Marshal(map[string]string{externalissue.SyndraReopenAssignmentDetail: uuid.NewString()})
+		for kind, want := range map[string]string{"issue_assigned": "这个 Bug 已重新打开，并重新指派给你，请继续处理。", "status_changed": "这个 Bug 已重新打开，当前状态：待办。"} {
+			msg.Type, msg.InboxItemID = kind, uuid.NewString()
+			before := len(api.sent)
+			if err := n.Send(ctx, msg); err != nil {
+				t.Fatal(err)
+			}
+			if len(api.sent) != before+1 || len(api.rootCards) != initialRootCards || api.sent[before].ReplyTarget != (lark.ReplyTarget{MessageID: firstRoot, InThread: true}) || api.sent[before].Text != want {
+				t.Fatal("expected one concise reply in the existing topic")
+			}
+		}
+	})
 	t.Run("QTB-1974 mentioned repair analysis and short receipt", func(t *testing.T) {
 		report, err := os.ReadFile("testdata/qtb-1974-mentioned.md")
 		if err != nil {

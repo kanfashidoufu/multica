@@ -30,6 +30,13 @@ const bugAutomationMetadataKey = "multica_bug_automation"
 
 const BugExpertName = "bug修复专家"
 
+// SyndraAssignmentInboxID identifies the member assignment already announced
+// by an import; SyndraReopenAssignmentDetail links only the reopening pair.
+const (
+	SyndraAssignmentInboxID      = "syndra_assignment_inbox_id"
+	SyndraReopenAssignmentDetail = "syndra_reopen_assignment"
+)
+
 // Workspace visibility alone does not grant permission to run an agent.
 func IsWorkspaceBugExpert(ctx context.Context, q *db.Queries, agent db.Agent, workspaceID pgtype.UUID) (bool, error) {
 	if agent.WorkspaceID != workspaceID || agent.Name != BugExpertName || agent.Kind != "user" ||
@@ -104,17 +111,17 @@ func bugAutomationMirror(existing db.Issue, description string, source bugSyncSt
 
 // Reuse the existing issue-row lock so a concurrent agent status update cannot
 // be overwritten by the older snapshot used to locate an imported issue.
-func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, assignment bugDeveloperAssignment, title, description string, source bugSyncState, priority string, metadata map[string]any) (db.Issue, db.Issue, error) {
+func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, assignment bugDeveloperAssignment, title, description string, source bugSyncState, priority string, metadata map[string]any) (db.Issue, db.Issue, *db.InboxItem, error) {
 	reviewer := assignment.Reviewer
 	tx, err := i.IssueService.TxStarter.Begin(ctx)
 	if err != nil {
-		return existing, db.Issue{}, err
+		return existing, db.Issue{}, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := i.Queries.WithTx(tx)
 	current, err := q.LockIssueForDescriptionUpdate(ctx, db.LockIssueForDescriptionUpdateParams{ID: existing.ID, WorkspaceID: existing.WorkspaceID})
 	if err != nil {
-		return existing, db.Issue{}, err
+		return existing, db.Issue{}, nil, err
 	}
 	// A retry from another Syndra worker must not roll back a newer snapshot.
 	var last struct {
@@ -130,7 +137,7 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 		before, e1 := time.Parse(time.RFC3339Nano, last.UpdatedAt)
 		after, e2 := time.Parse(time.RFC3339Nano, next)
 		if e1 == nil && e2 == nil && after.Before(before) {
-			return current, current, nil
+			return current, current, nil, nil
 		}
 	}
 	// Once provisioned, later syncs match the workspace member locally.
@@ -142,14 +149,14 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 	}
 	description, status, encoded, err := bugAutomationMirror(current, description, source, metadata)
 	if err != nil {
-		return current, db.Issue{}, err
+		return current, db.Issue{}, nil, err
 	}
 	updated, err := q.UpdateIssueFromExternalSync(ctx, db.UpdateIssueFromExternalSyncParams{
 		Title: title, Description: util.StrToText(description), Status: status,
 		Priority: priority, Metadata: encoded, ID: current.ID, WorkspaceID: current.WorkspaceID,
 	})
 	if err != nil {
-		return current, db.Issue{}, err
+		return current, db.Issue{}, nil, err
 	}
 	// Enrolled issues keep their execution owner; the source human is mirrored
 	// in metadata and drives branch confirmation and review handoff.
@@ -158,7 +165,7 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 		(current.AssigneeID != reviewer.UserID || current.AssigneeType.String != "member") {
 		hidden, err := projectaccess.ForMember(ctx, q, reviewer)
 		if err != nil {
-			return current, db.Issue{}, err
+			return current, db.Issue{}, nil, err
 		}
 		if hidden.CanSeeProject(updated.ProjectID) {
 			updated, err = q.UpdateIssue(ctx, db.UpdateIssueParams{
@@ -167,7 +174,7 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 				StartDate: updated.StartDate, DueDate: updated.DueDate,
 			})
 			if err != nil {
-				return current, db.Issue{}, err
+				return current, db.Issue{}, nil, err
 			}
 		} else {
 			i.warn("external bug sync: assignee cannot access issue; keeping local assignment",
@@ -181,45 +188,47 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 		// This source command stops work, unlike an ordinary Multica status edit.
 		// Settle the cancellations in the same transaction as the mirror write.
 		if err = q.DisableIssueWakeups(ctx, updated.ID); err != nil {
-			return current, db.Issue{}, err
+			return current, db.Issue{}, nil, err
 		}
 		cancelled, err = q.CancelAgentTasksByIssue(ctx, updated.ID)
 		if err != nil {
-			return current, db.Issue{}, err
+			return current, db.Issue{}, nil, err
 		}
 		for _, task := range cancelled {
 			if !task.StartedAt.Valid {
 				continue
 			}
 			if err = q.MarkPiTaskProcessCleanupPending(ctx, task.ID); err != nil {
-				return current, db.Issue{}, err
+				return current, db.Issue{}, nil, err
 			}
 		}
 		if err = service.SettleTerminalTaskState(ctx, q, cancelled...); err != nil {
-			return current, db.Issue{}, err
+			return current, db.Issue{}, nil, err
 		}
 	} else if handoffChanged {
 		cancelled, err = cancelBranchWaits(ctx, tx, current, "")
 		if err != nil {
-			return current, db.Issue{}, err
+			return current, db.Issue{}, nil, err
 		}
 		handoff, err = branchHandoffNotice(ctx, q, updated, reviewer.UserID)
 		if err != nil {
-			return current, db.Issue{}, err
+			return current, db.Issue{}, nil, err
 		}
 	}
 	if repairable {
 		busy, err := q.HasConflictingBugRepairTask(ctx, bugRepairConflict(updated, assignment.DeveloperAgentID))
 		if err != nil {
-			return current, db.Issue{}, err
+			return current, db.Issue{}, nil, err
 		}
 		repairable = !busy
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return current, db.Issue{}, err
+		return current, db.Issue{}, nil, err
 	}
+	var assignmentNotice *db.InboxItem
 	if updated.AssigneeType.String == "member" && (current.AssigneeID != updated.AssigneeID || current.AssigneeType != updated.AssigneeType) {
-		i.notifyAssignee(ctx, updated, updated.AssigneeID)
+		reopened := current.Status == "done" && updated.Status == "todo" && IsSyndraBug(updated)
+		assignmentNotice = i.notifyAssignee(ctx, updated, updated.AssigneeID, reopened)
 	}
 	if handoffChanged && reviewer.UserID.Valid && IsSyndraBug(updated) && metadata["bug_assignee_fallback_reason"] == nil {
 		if err := i.subscribeExpertReviewer(ctx, updated, reviewer); err != nil {
@@ -236,7 +245,7 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 	if repairable {
 		routed, routeErr := i.routeBugToExpert(ctx, updated, assignment)
 		if routeErr != nil {
-			return current, updated, fmt.Errorf("route synchronized bug to expert: %w", routeErr)
+			return current, updated, nil, fmt.Errorf("route synchronized bug to expert: %w", routeErr)
 		}
 		if routed.AssigneeID == assignment.DeveloperAgentID && routed.AssigneeType.String == "agent" && !handoffChanged {
 			if err := i.subscribeExpertReviewer(ctx, routed, reviewer); err != nil {
@@ -245,7 +254,7 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 		}
 		updated = routed
 	}
-	return current, updated, nil
+	return current, updated, assignmentNotice, nil
 }
 
 func (i *Importer) subscribeExpertReviewer(ctx context.Context, bug db.Issue, member db.Member) error {

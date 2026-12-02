@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/externalissue"
 	"github.com/multica-ai/multica/server/internal/handler"
 	"github.com/multica-ai/multica/server/internal/inbox"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
@@ -295,6 +296,16 @@ func issueNotification(
 	details []byte,
 	prefs inbox.Preferences,
 ) inbox.Notification {
+	// Preserve separate inbox preferences for status and assignment, but link
+	// this recipient's two notices when they describe the same Syndra reopen.
+	if notifType == "status_changed" && recipientType == "member" && issueStatus == "todo" {
+		payload, _ := e.Payload.(map[string]any)
+		ref, _ := payload[externalissue.SyndraAssignmentInboxID].(string)
+		issue, ok := payload["issue"].(handler.IssueResponse)
+		if ref != "" && payload["prev_status"] == "done" && ok && issue.ID == issueID && issue.AssigneeID != nil && *issue.AssigneeID == recipientID {
+			details = withDetail(details, externalissue.SyndraReopenAssignmentDetail, ref)
+		}
+	}
 	return inbox.Notification{
 		Params: db.CreateInboxItemParams{
 			ID:            dbid.NewV7(),
@@ -960,7 +971,8 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 			assigneeDetails, _ := json.Marshal(detailsMap)
 
 			// Direct: notify new assignee about assignment when it owns an inbox.
-			if issue.AssigneeType != nil && issue.AssigneeID != nil && isAssignmentRecipientType(*issue.AssigneeType) {
+			alreadyNotified, _ := payload[externalissue.SyndraAssignmentInboxID].(string)
+			if alreadyNotified == "" && issue.AssigneeType != nil && issue.AssigneeID != nil && isAssignmentRecipientType(*issue.AssigneeType) {
 				notifyDirect(ctx, queries, bus,
 					*issue.AssigneeType, *issue.AssigneeID,
 					e.WorkspaceID, e, issue.ID, issue.Status,

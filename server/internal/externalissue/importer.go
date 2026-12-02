@@ -565,7 +565,7 @@ func (i *Importer) Import(ctx context.Context, req Request) (Result, error) {
 		"attachment_count", len(attachments),
 		"attachment_error_count", len(attachmentErrors),
 	)
-	i.notifyAssignee(ctx, res.Issue, assignee.UserID)
+	i.notifyAssignee(ctx, res.Issue, assignee.UserID, false)
 	return Result{
 		Issue:            res.Issue,
 		Attachments:      attachments,
@@ -617,7 +617,7 @@ func (i *Importer) updateExistingExternalIssue(ctx context.Context, existing db.
 		"title_changed", existing.Title != updated.Title,
 		"description_changed", textString(existing.Description) != textString(updated.Description),
 	)
-	i.publishExternalIssueUpdated(ctx, existing, updated, "external_issue_sync")
+	i.publishExternalIssueUpdated(ctx, existing, updated, "external_issue_sync", nil)
 	return updated, nil
 }
 
@@ -821,7 +821,7 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 			"issue_id", util.UUIDToString(existing.ID),
 			"issue_number", existing.Number,
 		)
-		existing, updated, err := i.updateBugSyncMirror(ctx, existing, assignment, title, description, state, priority, metadata)
+		existing, updated, notice, err := i.updateBugSyncMirror(ctx, existing, assignment, title, description, state, priority, metadata)
 		if err != nil {
 			i.warn("external bug sync: existing issue update failed",
 				"provider", provider,
@@ -847,7 +847,7 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 			"title_changed", existing.Title != updated.Title,
 			"description_changed", textString(existing.Description) != textString(updated.Description),
 		)
-		i.publishExternalIssueUpdated(ctx, existing, updated, "external_bug_sync")
+		i.publishExternalIssueUpdated(ctx, existing, updated, "external_bug_sync", notice)
 		i.publishIssueMetadataChanged(updated, "external_bug_sync")
 		return BugSyncItemResult{
 			Issue:          updated,
@@ -909,7 +909,7 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 				"issue_id", util.UUIDToString(existing.ID),
 				"issue_number", existing.Number,
 			)
-			existing, updated, updateErr := i.updateBugSyncMirror(ctx, existing, assignment, title, description, state, priority, metadata)
+			existing, updated, notice, updateErr := i.updateBugSyncMirror(ctx, existing, assignment, title, description, state, priority, metadata)
 			if updateErr != nil {
 				i.warn("external bug sync: raced issue update failed",
 					"provider", provider,
@@ -933,7 +933,7 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 				"status", updated.Status,
 				"priority", updated.Priority,
 			)
-			i.publishExternalIssueUpdated(ctx, existing, updated, "external_bug_sync")
+			i.publishExternalIssueUpdated(ctx, existing, updated, "external_bug_sync", notice)
 			i.publishIssueMetadataChanged(updated, "external_bug_sync")
 			return BugSyncItemResult{
 				Issue:          updated,
@@ -970,17 +970,17 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 		"assignee_id", util.UUIDToString(assignment.Reviewer.UserID),
 	)
 
-	before, updated, err := i.updateBugSyncMirror(ctx, res.Issue, assignment, title, description, state, priority, metadata)
+	before, updated, notice, err := i.updateBugSyncMirror(ctx, res.Issue, assignment, title, description, state, priority, metadata)
 	if err != nil {
-		i.notifyAssignee(ctx, res.Issue, assignment.Reviewer.UserID)
+		i.notifyAssignee(ctx, res.Issue, assignment.Reviewer.UserID, false)
 		return BugSyncItemResult{}, fmt.Errorf("sync newly created bug: %w", err)
 	}
 	if before.AssigneeID != updated.AssigneeID || before.AssigneeType != updated.AssigneeType {
-		i.publishExternalIssueUpdated(ctx, before, updated, "external_bug_agent_routing")
+		i.publishExternalIssueUpdated(ctx, before, updated, "external_bug_agent_routing", notice)
 	}
 	i.publishIssueMetadataChanged(updated, "external_bug_sync")
 
-	i.notifyAssignee(ctx, updated, assignment.Reviewer.UserID)
+	i.notifyAssignee(ctx, updated, assignment.Reviewer.UserID, false)
 	return BugSyncItemResult{
 		Issue:          updated,
 		Provider:       provider,
@@ -990,9 +990,9 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 	}, nil
 }
 
-func (i *Importer) notifyAssignee(ctx context.Context, issue db.Issue, assigneeID pgtype.UUID) {
+func (i *Importer) notifyAssignee(ctx context.Context, issue db.Issue, assigneeID pgtype.UUID, reopened bool) *db.InboxItem {
 	if !assigneeID.Valid {
-		return
+		return nil
 	}
 	rowsAffected, err := i.Queries.AddIssueSubscriber(ctx, db.AddIssueSubscriberParams{
 		IssueID:  issue.ID,
@@ -1010,13 +1010,18 @@ func (i *Importer) notifyAssignee(ctx context.Context, issue db.Issue, assigneeI
 		i.publishSubscriberAdded(issue, assigneeID)
 	}
 
-	details, _ := json.Marshal(map[string]any{
+	id := dbid.NewV7()
+	fields := map[string]string{
 		"issue_id": util.UUIDToString(issue.ID),
 		"origin":   OriginType,
 		"reason":   "assignee",
-	})
+	}
+	if reopened {
+		fields[SyndraReopenAssignmentDetail] = util.UUIDToString(id)
+	}
+	details, _ := json.Marshal(fields)
 	item, err := i.Queries.CreateInboxItem(ctx, db.CreateInboxItemParams{
-		ID:            dbid.NewV7(),
+		ID:            id,
 		WorkspaceID:   issue.WorkspaceID,
 		RecipientType: "member",
 		RecipientID:   assigneeID,
@@ -1035,9 +1040,10 @@ func (i *Importer) notifyAssignee(ctx context.Context, issue db.Issue, assigneeI
 			"assignee_id", util.UUIDToString(assigneeID),
 			"error", err,
 		)
-		return
+		return nil
 	}
 	i.publishInboxNew(item, issue.Status)
+	return &item
 }
 
 func (i *Importer) publishSubscriberAdded(issue db.Issue, assigneeID pgtype.UUID) {
@@ -1090,7 +1096,7 @@ func (i *Importer) publishInboxNew(item db.InboxItem, issueStatus string) {
 	})
 }
 
-func (i *Importer) publishExternalIssueUpdated(ctx context.Context, prev db.Issue, updated db.Issue, source string) {
+func (i *Importer) publishExternalIssueUpdated(ctx context.Context, prev db.Issue, updated db.Issue, source string, assignment *db.InboxItem) {
 	if i.Bus == nil {
 		return
 	}
@@ -1101,29 +1107,34 @@ func (i *Importer) publishExternalIssueUpdated(ctx context.Context, prev db.Issu
 			issuePayload = issue
 		}
 	}
+	payload := map[string]any{
+		"issue":               issuePayload,
+		"assignee_changed":    prev.AssigneeType != updated.AssigneeType || prev.AssigneeID != updated.AssigneeID,
+		"status_changed":      prev.Status != updated.Status,
+		"priority_changed":    prev.Priority != updated.Priority,
+		"project_changed":     false,
+		"description_changed": textString(prev.Description) != textString(updated.Description),
+		"title_changed":       prev.Title != updated.Title,
+		"prev_title":          prev.Title,
+		"prev_assignee_type":  textString(prev.AssigneeType),
+		"prev_assignee_id":    util.UUIDToPtr(prev.AssigneeID),
+		"prev_status":         prev.Status,
+		"prev_priority":       prev.Priority,
+		"prev_description":    util.TextToPtr(prev.Description),
+		"creator_type":        prev.CreatorType,
+		"creator_id":          util.UUIDToString(prev.CreatorID),
+		"source":              source,
+	}
+	if assignment != nil && updated.AssigneeType.String == "member" && updated.AssigneeID == assignment.RecipientID && IsSyndraBug(updated) {
+		// The importer already wrote and announced this member's assignment.
+		// Keep broadcasting the actual field changes for all other consumers.
+		payload[SyndraAssignmentInboxID] = util.UUIDToString(assignment.ID)
+	}
 	i.Bus.Publish(events.Event{
 		Type:        protocol.EventIssueUpdated,
 		WorkspaceID: util.UUIDToString(updated.WorkspaceID),
 		ActorType:   "system",
-		ActorID:     "",
-		Payload: map[string]any{
-			"issue":               issuePayload,
-			"assignee_changed":    prev.AssigneeType != updated.AssigneeType || prev.AssigneeID != updated.AssigneeID,
-			"status_changed":      prev.Status != updated.Status,
-			"priority_changed":    prev.Priority != updated.Priority,
-			"project_changed":     false,
-			"description_changed": textString(prev.Description) != textString(updated.Description),
-			"title_changed":       prev.Title != updated.Title,
-			"prev_title":          prev.Title,
-			"prev_assignee_type":  textString(prev.AssigneeType),
-			"prev_assignee_id":    util.UUIDToPtr(prev.AssigneeID),
-			"prev_status":         prev.Status,
-			"prev_priority":       prev.Priority,
-			"prev_description":    util.TextToPtr(prev.Description),
-			"creator_type":        prev.CreatorType,
-			"creator_id":          util.UUIDToString(prev.CreatorID),
-			"source":              source,
-		},
+		Payload:     payload,
 	})
 }
 

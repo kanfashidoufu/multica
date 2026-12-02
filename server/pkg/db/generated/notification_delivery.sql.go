@@ -125,6 +125,7 @@ SELECT
     i.severity,
     i.title,
     i.body,
+    i.details,
     i.issue_id,
     i.actor_type,
     i.actor_id,
@@ -173,6 +174,7 @@ type GetNotificationDeliveryMessageRow struct {
 	Severity        string             `json:"severity"`
 	Title           string             `json:"title"`
 	Body            pgtype.Text        `json:"body"`
+	Details         []byte             `json:"details"`
 	IssueID         pgtype.UUID        `json:"issue_id"`
 	ActorType       pgtype.Text        `json:"actor_type"`
 	ActorID         pgtype.UUID        `json:"actor_id"`
@@ -204,6 +206,7 @@ func (q *Queries) GetNotificationDeliveryMessage(ctx context.Context, arg GetNot
 		&i.Severity,
 		&i.Title,
 		&i.Body,
+		&i.Details,
 		&i.IssueID,
 		&i.ActorType,
 		&i.ActorID,

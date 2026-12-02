@@ -51,6 +51,7 @@ SELECT
     i.severity,
     i.title,
     i.body,
+    i.details,
     i.issue_id,
     i.actor_type,
     i.actor_id,

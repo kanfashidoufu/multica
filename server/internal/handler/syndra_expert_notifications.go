@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -21,6 +22,21 @@ type SyndraExpertNotifications struct{ Handler *Handler }
 
 func (c SyndraExpertNotifications) Name() string              { return "syndra_expert_feishu" }
 func (c SyndraExpertNotifications) PreferenceChannel() string { return "lark" }
+
+// Both rows keep their own preferences. If assignment is muted, the enabled
+// status row can still claim the key; no time window or message-text matching.
+func (SyndraExpertNotifications) CoalescedInboxID(kind string, details json.RawMessage) pgtype.UUID {
+	if kind == "status_changed" || kind == "issue_assigned" {
+		var fields map[string]string
+		if json.Unmarshal(details, &fields) == nil && fields[externalissue.SyndraReopenAssignmentDetail] != "" {
+			id, err := util.ParseUUID(fields[externalissue.SyndraReopenAssignmentDetail])
+			if err == nil {
+				return id
+			}
+		}
+	}
+	return pgtype.UUID{}
+}
 func (c SyndraExpertNotifications) MatchesIssue(ctx context.Context, workspace, id pgtype.UUID) (bool, error) {
 	q := c.Handler.Queries
 	ws, err := q.GetWorkspace(ctx, workspace)
@@ -154,7 +170,14 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 			_, err := h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, ReplyTarget: target, Markdown: content, IdempotencyKey: msg.InboxItemID})
 			return err
 		}
-		_, err := h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, ReplyTarget: target, Text: content, IdempotencyKey: msg.InboxItemID})
+		text := content
+		if c.CoalescedInboxID(msg.Type, msg.Details).Valid {
+			text = "这个 Bug 已重新打开，当前状态：待办。"
+			if msg.Type == "issue_assigned" {
+				text = "这个 Bug 已重新打开，并重新指派给你，请继续处理。"
+			}
+		}
+		_, err := h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, ReplyTarget: target, Text: text, IdempotencyKey: msg.InboxItemID})
 		return err
 	}
 	err = send(true)

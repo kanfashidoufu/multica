@@ -25,6 +25,7 @@ type NotificationMessage struct {
 	Severity          string
 	Title             string
 	Body              string
+	Details           json.RawMessage
 	IssueID           string
 	IssueIdentifier   string
 	IssueStatus       string
@@ -37,6 +38,12 @@ type NotificationMessage struct {
 type NotificationChannel interface {
 	Name() string
 	Send(ctx context.Context, msg NotificationMessage) error
+}
+
+// A channel can group different inbox rows for the same recipient and event.
+// Preferences are evaluated before either row can claim the delivery key.
+type coalescingChannel interface {
+	CoalescedInboxID(notifType string, details json.RawMessage) pgtype.UUID
 }
 
 // Installation channels address the recipient using their own app's identity,
@@ -154,7 +161,14 @@ func (d *Dispatcher) enqueueInboxEvent(e events.Event) {
 		if muted {
 			continue
 		}
-		dedupeKey := fmt.Sprintf("%s:%s:%s", channelName, stringField(item, "id"), stringField(item, "recipient_id"))
+		dedupeID := inboxItemID
+		if c, ok := channel.(coalescingChannel); ok {
+			details, _ := item["details"].(json.RawMessage)
+			if id := c.CoalescedInboxID(notifType, details); id.Valid {
+				dedupeID = id
+			}
+		}
+		dedupeKey := fmt.Sprintf("%s:%s:%s", channelName, util.UUIDToString(dedupeID), stringField(item, "recipient_id"))
 		if err := d.queries.CreateNotificationDelivery(ctx, db.CreateNotificationDeliveryParams{
 			InboxItemID:     inboxItemID,
 			WorkspaceID:     workspaceID,
@@ -244,6 +258,7 @@ func (d *Dispatcher) messageFromRow(row db.GetNotificationDeliveryMessageRow) No
 		Severity:          row.Severity,
 		Title:             row.Title,
 		Body:              textValue(row.Body),
+		Details:           row.Details,
 		IssueID:           issueID,
 		IssueIdentifier:   identifier,
 		IssueStatus:       textValue(row.IssueStatus),
