@@ -770,6 +770,9 @@ func TestHTTPClient_SendMarkdownCard_HappyPath(t *testing.T) {
 			if card["schema"] != "2.0" {
 				t.Errorf("card.schema: got %v want \"2.0\"", card["schema"])
 			}
+			if _, exists := card["header"]; exists {
+				t.Error("ordinary Markdown replies must stay headerless")
+			}
 			bodyDoc, _ := card["body"].(map[string]any)
 			elements, _ := bodyDoc["elements"].([]any)
 			if len(elements) != 1 {

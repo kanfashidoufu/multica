@@ -86,6 +86,8 @@ Proactive Bug notifications from the expert also preserve Markdown in repair rep
 
 Replies to the expert’s task notification use a separate conversation per task and recipient. If Feishu rejects a threaded reply, the expert quotes that task’s message instead. General messages stay in the main chat. In a group, a new `/issue` can be discussed in its own thread; private notifications are not copied into the group.
 
+When the expert first notifies you about a new task, its discussion opens with a card showing the issue key, problem summary and a link to the task. Existing topics keep their original message.
+
 ## Images and files from the agent
 
 When file delivery is enabled, text and supported images attached to an agent’s reply appear together in one Feishu message. Images update that message as they finish uploading; files arrive separately in the same conversation. An image-only reply can use an image message. Supported images are limited to 10 MB; unsupported, larger, or explicitly rejected images are sent as files, up to 30 MB. This requires object storage and the application’s resource upload permission. If delivery fails or cannot be confirmed, the attachments remain available on the reply in Multica. Check the conversation before requesting a resend.

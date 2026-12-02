@@ -439,12 +439,8 @@ func (c *httpAPIClient) SendTextMessage(ctx context.Context, p SendTextParams) (
 	return resp.Data.MessageID, nil
 }
 
-func markdownCardContent(markdown, summary string) (string, error) {
-	return markdownCardJSON(markdownImageLinks(markdown), summary)
-}
-
 // Only callers holding uploaded image keys may bypass URL-image degradation.
-func markdownCardJSON(markdown, summary string) (string, error) {
+func markdownCardJSON(markdown, summary, header string) (string, error) {
 	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
@@ -456,6 +452,9 @@ func markdownCardJSON(markdown, summary string) (string, error) {
 	}
 	if summary != "" {
 		card["config"].(map[string]any)["summary"] = map[string]any{"content": summary}
+	}
+	if header != "" {
+		card["header"] = map[string]any{"template": "blue", "title": map[string]string{"tag": "plain_text", "content": header}}
 	}
 	cardBytes, err := json.Marshal(card)
 	if err != nil {
@@ -489,7 +488,7 @@ func (c *httpAPIClient) SendMarkdownCard(ctx context.Context, p SendMarkdownCard
 	if p.Markdown == "" {
 		return "", errors.New("lark http client: missing markdown body")
 	}
-	content, err := markdownCardContent(p.Markdown, p.Summary)
+	content, err := markdownCardJSON(markdownImageLinks(p.Markdown), p.Summary, p.Header)
 	if err != nil {
 		return "", err
 	}

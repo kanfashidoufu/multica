@@ -327,6 +327,8 @@ type SendMarkdownCardParams struct {
 	// **bold**, *italic*, `inline code`, fenced code blocks, headings,
 	// ordered + unordered lists, links, tables, blockquotes, separators.
 	Markdown string
+	// Header is an optional plain-text title for a standalone card.
+	Header string
 	// Summary, when non-empty, is rendered as the single-line preview
 	// Lark shows in the chat list / desktop notification. Empty falls
 	// back to whatever Lark derives from the body.

@@ -25,6 +25,7 @@ type recordingBugBot struct {
 	lark.APIClient
 	sent       []lark.SendTextParams
 	cards      []lark.SendMarkdownCardParams
+	rootCards  []lark.SendMarkdownCardParams
 	incoming   lark.LarkMessage
 	history    []lark.LarkMessage
 	beforeRead func()
@@ -56,6 +57,10 @@ func (b *recordingBugBot) SendTextMessage(_ context.Context, p lark.SendTextPara
 }
 
 func (b *recordingBugBot) SendMarkdownCard(_ context.Context, p lark.SendMarkdownCardParams) (string, error) {
+	if p.RecipientID != "" && !p.ReplyTarget.IsSet() {
+		b.rootCards = append(b.rootCards, p)
+		return "om_card_" + p.IdempotencyKey, nil
+	}
 	b.cards = append(b.cards, p)
 	return "om_card", nil
 }
@@ -236,12 +241,16 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	message := notifications.NotificationMessage{WorkspaceID: ws, RecipientUserID: testUserID, IssueID: bug, InboxItemID: uuid.NewString(), IssueIdentifier: "QTB-1974", Body: "请确认分支", RecipientExternal: "ou_login_only"}
 	send := func(kind, recipient string) {
 		t.Helper()
+		texts, cards := len(api.sent), len(api.rootCards)
 		if err := n.Send(ctx, message); err != nil {
 			t.Fatal(err)
 		}
+		if len(api.sent) != texts+1 || len(api.rootCards) != cards+1 {
+			t.Fatalf("expected one root card and one threaded update, got %d cards and %d texts", len(api.rootCards)-cards, len(api.sent)-texts)
+		}
 		p := api.sent[len(api.sent)-1]
-		root := api.sent[len(api.sent)-2]
-		if root.RecipientIDType != kind || root.RecipientID != recipient || p.ReplyTarget.MessageID != "om_"+root.IdempotencyKey || !p.ReplyTarget.InThread || p.InstallationID.AppID != bot.AppID || p.IdempotencyKey != message.InboxItemID {
+		root := api.rootCards[cards]
+		if !strings.Contains(root.Header, message.IssueIdentifier) || root.InstallationID.AppID != bot.AppID || root.RecipientIDType != kind || root.RecipientID != recipient || root.IdempotencyKey == "" || root.IdempotencyKey == message.InboxItemID || p.ReplyTarget.MessageID != "om_card_"+root.IdempotencyKey || !p.ReplyTarget.InThread || p.InstallationID.AppID != bot.AppID || p.IdempotencyKey != message.InboxItemID {
 			t.Fatalf("unexpected delivery to %s:%s", p.RecipientIDType, p.RecipientID)
 		}
 	}
@@ -251,7 +260,24 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	f.Insert(t, "channel_user_binding", testutil.Cols{"workspace_id": ws, "channel_type": "feishu", "installation_id": bot.ID, "multica_user_id": testUserID, "channel_user_id": "ou_expert"})
 	send("open_id", "ou_expert")
 	firstRoot := api.sent[len(api.sent)-1].ReplyTarget.MessageID
+	initialRootCards := len(api.rootCards)
 	f.Cleanup(t, "DELETE FROM local_syndra_feishu_issue_topic WHERE installation_id=$1", bot.ID)
+	t.Run("reuse legacy text root without sending a card", func(t *testing.T) {
+		id := f.Issue(t, "Existing topic", testutil.Cols{"assignee_type": "agent", "assignee_id": expert})
+		const legacy = "om_existing_text"
+		if _, err := n.Handler.rememberExpertRoot(ctx, bot.ID, parseUUID(testUserID), parseUUID(id), "open_id", "ou_expert", legacy); err != nil {
+			t.Fatal(err)
+		}
+		next := message
+		next.IssueID, next.InboxItemID = id, uuid.NewString()
+		texts := len(api.sent)
+		if err := n.Send(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+		if len(api.rootCards) != initialRootCards || len(api.sent) != texts+1 || api.sent[texts].ReplyTarget != (lark.ReplyTarget{MessageID: legacy, InThread: true}) {
+			t.Fatal("existing topic was replaced or duplicated")
+		}
+	})
 	t.Run("separate issues and authenticated replies", func(t *testing.T) {
 		manual := f.Issue(t, "Manual task", testutil.Cols{"assignee_type": "agent", "assignee_id": expert})
 		data := message
@@ -323,6 +349,9 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			t.Fatalf("report sent as cards=%d, texts=%d", len(api.cards), len(api.sent)-texts)
 		}
 		card := api.cards[0]
+		if len(api.rootCards) != initialRootCards {
+			t.Fatal("a follow-up or manual task recreated a topic card")
+		}
 		if card.InstallationID.AppID != bot.AppID || card.ReplyTarget != (lark.ReplyTarget{MessageID: firstRoot, InThread: true}) || card.IdempotencyKey != msg.InboxItemID {
 			t.Fatal("report changed recipient, sender or idempotency key")
 		}

@@ -140,7 +140,11 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 	body, issueURL := msg.Body, msg.URL
 	msg.Body, msg.URL = "", ""
 	content, rich := lark.FormatExpertNotification(enterpriseLark.NotificationText(msg), body, issueURL)
-	root, err := h.expertIssueRoot(ctx, selected, creds, user, bug.ID, idType, recipient, msg.IssueIdentifier+" · "+bug.Title)
+	root, err := h.expertIssueRoot(ctx, selected.ID, user, bug.ID, idType, recipient, func(key string) (string, error) {
+		card := lark.ExpertTopicCard(msg.IssueIdentifier, bug.Title, bug.Metadata, issueURL)
+		card.InstallationID, card.RecipientIDType, card.RecipientID, card.IdempotencyKey = creds, idType, recipient, key
+		return h.LarkAPIClient.SendMarkdownCard(ctx, card)
+	})
 	if err != nil {
 		return err
 	}

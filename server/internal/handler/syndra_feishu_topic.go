@@ -17,24 +17,24 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
-func (h *Handler) expertIssueRoot(ctx context.Context, inst lark.Installation, creds lark.InstallationCredentials, member, issue pgtype.UUID, kind, address, title string) (string, error) {
+func (h *Handler) expertIssueRoot(ctx context.Context, installation, member, issue pgtype.UUID, kind, address string, send func(key string) (string, error)) (string, error) {
 	const scope = "installation_id=$1 AND member_id=$2 AND issue_id=$3 AND recipient_type=$4 AND recipient_id=$5"
 	var root string
-	err := h.DB.QueryRow(ctx, "SELECT root_message_id FROM local_syndra_feishu_issue_topic WHERE "+scope, inst.ID, member, issue, kind, address).Scan(&root)
+	err := h.DB.QueryRow(ctx, "SELECT root_message_id FROM local_syndra_feishu_issue_topic WHERE "+scope, installation, member, issue, kind, address).Scan(&root)
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return root, err
 	}
 	// Concurrent first notifications send the same root with the same provider
 	// idempotency key, but each actual notification keeps its own inbox UUID.
-	key := uuid.NewSHA1(inst.ID.Bytes, []byte(strings.Join([]string{"issue-topic", uuidToString(member), uuidToString(issue), kind, address}, ":"))).String()
-	root, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, RecipientIDType: kind, RecipientID: address, IdempotencyKey: key, Text: title + "\n关于这张任务，请在这里回复。"})
+	key := uuid.NewSHA1(installation.Bytes, []byte(strings.Join([]string{"issue-topic", uuidToString(member), uuidToString(issue), kind, address}, ":"))).String()
+	root, err = send(key)
 	if err != nil {
 		return "", err
 	}
 	if root == "" {
 		return "", errors.New("Feishu did not return a task root")
 	}
-	return h.rememberExpertRoot(ctx, inst.ID, member, issue, kind, address, root)
+	return h.rememberExpertRoot(ctx, installation, member, issue, kind, address, root)
 }
 
 func (h *Handler) rememberExpertRoot(ctx context.Context, installation, member, issue pgtype.UUID, kind, address, root string) (string, error) {
@@ -81,7 +81,9 @@ func (h *Handler) ExpertCreatedIssueTarget(ctx context.Context, inst lark.Instal
 		if e != nil {
 			return none, e
 		}
-		root, err = h.expertIssueRoot(ctx, inst, creds, b.MulticaUserID, res.IssueID, "open_id", string(msg.SenderOpenID), res.IssueIdentifier+" · "+issue.Title)
+		root, err = h.expertIssueRoot(ctx, inst.ID, b.MulticaUserID, res.IssueID, "open_id", string(msg.SenderOpenID), func(key string) (string, error) {
+			return h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, RecipientIDType: "open_id", RecipientID: string(msg.SenderOpenID), IdempotencyKey: key, Text: res.IssueIdentifier + " · " + issue.Title + "\n关于这张任务，请在这里回复。"})
+		})
 	} else {
 		root, err = h.rememberExpertRoot(ctx, inst.ID, b.MulticaUserID, res.IssueID, "open_id", string(msg.SenderOpenID), msg.MessageID)
 	}
