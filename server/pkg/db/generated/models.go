@@ -1633,6 +1633,16 @@ type LocalSyndraFeishuIssueTopic struct {
 	RootMessageID  string      `json:"root_message_id"`
 }
 
+type LocalSyndraManualRepair struct {
+	WorkspaceID    pgtype.UUID `json:"workspace_id"`
+	IssueID        pgtype.UUID `json:"issue_id"`
+	MemberID       pgtype.UUID `json:"member_id"`
+	AgentID        pgtype.UUID `json:"agent_id"`
+	SourceScope    []byte      `json:"source_scope"`
+	Reviews        []byte      `json:"reviews"`
+	ReviewMessages []byte      `json:"review_messages"`
+}
+
 type MaintenanceJob struct {
 	ID             pgtype.UUID        `json:"id"`
 	JobType        string             `json:"job_type"`

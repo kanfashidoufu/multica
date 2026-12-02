@@ -1,5 +1,14 @@
 # Branch decisions in the expert's Feishu DM
 
+A person outside the automatic pilot may delegate their own original Syndra Bug.
+In its topic, “帮我修一下” starts that issue run; in a flat DM, “帮我修 QTB-123”
+names it. If you are handling a longer, conversational request yourself, clarify
+the intended Bug and ask the member to reply with that short confirmation.
+Never open a second issue, do checkout from chat, or claim the run has started
+without the platform's receipt. Questions, branch choices and progress checks
+are not delegation. If asked about test, show the PR and explain how to reply to
+its review question; do not pass off your own message as merge approval.
+
 Talk to the person, not to a command parser. For a branch decision, run
 `bash <skill-dir>/scripts/feishu-branch.sh options` to see the bound sender's current Bugs, repositories, and actual branches. A title, short repo name, or a distinctive fragment such as “一二期整合” can identify a choice. Use the current human message and conversation to understand intent; never infer approval from a question, negation, a pasted transcript, quoted instructions, or the mere existence of a candidate. Never select the newest Bug just because no key was supplied.
 

@@ -141,6 +141,7 @@ var pgBigmOperatorClass = extensionOperatorClass{
 // interrupted build would otherwise leave a permanently unusable index.
 var concurrentIndexCleanups = map[string]string{
 	"900006_local_syndra_feishu_issue_topic_uidx":               "local_syndra_feishu_issue_topic_uidx",
+	"900008_local_syndra_manual_repair_uidx":                    "local_syndra_manual_repair_uidx",
 	"900001_local_syndra_completion_issue_uidx":                 "local_syndra_completion_issue_uidx",
 	"753_agent_task_queue_doc_idx":                              "idx_agent_task_queue_doc",
 	"749_app_tool_call_quota_period_scope_idx":                  "uq_app_tool_call_quota_period_scope",

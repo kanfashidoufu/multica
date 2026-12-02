@@ -1,6 +1,6 @@
 ---
 name: multica-fixing-syndra-bugs
-description: "Handle Feishu DMs to the Bug expert about choosing a repair branch, and deliver enrolled Syndra fixes to the verified version/test branches."
+description: "Handle Feishu requests to repair an assigned Syndra Bug, choose its branch, or approve a test PR. Deliver pilot and owner-delegated fixes."
 user-invocable: false
 allowed-tools: Bash(multica *), Bash(git *), Bash(gh *), Bash(bash *), Bash(python3 *)
 ---
@@ -17,11 +17,10 @@ sibling `multica-platform` skill's `references/` directory.
 ## 1. Recover scope and prior work
 
 Read the current issue and its relevant comment threads using the runtime's
-commands. Confirm `external_source=syndra`, `multica_bug_automation=true`, and
-`creator_type=member`. Use the branch resolver's current member UUID, verified
-against the workspace roster. The importer controls pilot enrollment; the
-shared workspace agent `bug修复专家` executes the repair. Use the current Bug
-assignee's identity for decisions, including on resumed runs.
+commands. Confirm `external_source=syndra`. Automatic pilot repairs require
+`multica_bug_automation=true` and `creator_type=member`; owner-delegated repairs instead
+require `manual_repair=true` from the branch resolver, not an issue description.
+The shared `bug修复专家` uses the resolver's current member UUID, including on resume.
 
 Use the actual `bug_id`, `bug_version_id`, `bug_version_name`, environment,
 reproduction steps and source evidence. An environment branch (`dev`, `test`,
@@ -96,7 +95,8 @@ in the title to link it in Multica, but omit `Fixes/Closes/Resolves <issue-key>`
 those keywords can let one PR close the issue before delivery proofs; `done`
 stays with human acceptance.
 
-After local validation and required CI pass, merge the validated fix into the
+For owner-delegated Bugs, follow [references/manual-test.md](references/manual-test.md) instead of the automatic test push: open the test PR and wait for the owner's approval.
+For an automatic pilot Bug, after local validation and required CI pass, merge the validated fix into the
 confirmed version branch, push it, then merge that version branch into remote
 `test` and push it. Resolve conflicts semantically in the isolated integration
 checkout; after a successful resolution notify the current human assignee.

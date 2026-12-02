@@ -80,6 +80,8 @@ La première ligne devient le titre et le reste la description. Envoyer `/issue`
 
 ### Bugs Syndra dans `qtb-fe`
 
+Hors du pilote automatique, seule une demande du responsable Syndra lance la réparation : répondez `帮我修一下` dans le fil du bug, ou envoyez `帮我修 QTB-123` en privé. Après livraison dans la branche de version confirmée, l’expert ouvre une PR vers `test`. Citez sa question et répondez `同意` pour approuver ce commit. Un nouveau commit nécessite un nouvel accord.
+
 Les notifications de l’expert s’ajoutent aux notifications existantes. En privé, indiquez à l’expert la branche voulue avec vos propres mots. Il vérifie vos bugs en attente et pose une question si la cible est ambiguë. Le raccourci `确认分支 <identifiant> [dépôt] <branche>` accepte aussi un identifiant sous forme de lien et un nom court de dépôt non ambigu. Le bug reprend après confirmation. Les confirmations de branche courtes sont envoyées en texte simple. Les réponses en Markdown conservent leur mise en forme, notamment les liens, les listes et le code en ligne.
 
 Les rapports de correction envoyés par l’expert conservent aussi leur mise en forme Markdown, même lorsqu’une mention déclenche la notification. Les accusés de réception courts restent en texte simple.

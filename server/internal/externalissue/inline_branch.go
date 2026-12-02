@@ -155,8 +155,14 @@ func (i *Importer) RecoverClosedBranchTicket(ctx context.Context, ticket db.Issu
 // human comment (which locks the bug). A live native wait binds the reply to a
 // real repository discovery. Never select a repository by candidate ordering.
 func (i *Importer) ApplyInlineBranchReply(ctx context.Context, bug db.Issue, c db.Comment) (db.Issue, bool, error) {
-	if c.AuthorType != "member" || c.IssueID != bug.ID || c.WorkspaceID != bug.WorkspaceID || !IsInlineBranchCommand(c.Content) || !IsSyndraBug(bug) || !bugAutomationEnrolled(bug.Metadata) {
+	if c.AuthorType != "member" || c.IssueID != bug.ID || c.WorkspaceID != bug.WorkspaceID || !IsInlineBranchCommand(c.Content) || !IsSyndraBug(bug) || bug.AssigneeType.String != "agent" {
 		return db.Issue{}, false, nil
+	}
+	if !bugAutomationEnrolled(bug.Metadata) {
+		_, active, err := ManualRepair(ctx, i.Queries, bug)
+		if err != nil || !active {
+			return db.Issue{}, false, err
+		}
 	}
 	ticket, changed, err := i.applyBranchChoice(ctx, bug, c, nil)
 	if errors.Is(err, errInlineNotAvailable) {
@@ -197,8 +203,14 @@ func branchCandidates(ticket db.Issue) []string {
 
 // Reads and writes share every scope, identity and wait-liveness check.
 func (i *Importer) branchWaits(ctx context.Context, bug db.Issue, user pgtype.UUID, includeSatisfied bool) ([]*branchWait, error) {
-	if !IsSyndraBug(bug) || !bugAutomationEnrolled(bug.Metadata) {
+	if !IsSyndraBug(bug) {
 		return nil, nil
+	}
+	if !bugAutomationEnrolled(bug.Metadata) {
+		_, active, err := ManualRepair(ctx, i.Queries, bug)
+		if err != nil || !active {
+			return nil, err
+		}
 	}
 	q := i.Queries
 	ws, err := q.GetWorkspace(ctx, bug.WorkspaceID)

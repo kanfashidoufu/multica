@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -190,11 +191,8 @@ func (i *Importer) BranchScope(ctx context.Context, issue db.Issue, repo string)
 		mirroredBranchOwner
 	}
 	if issue.OriginType.String != OriginType || json.Unmarshal(issue.Metadata, &m) != nil ||
-		m.Source != defaultBugProvider || !m.Enabled || m.Version <= 0 || strings.TrimSpace(m.Env) == "" {
+		m.Source != defaultBugProvider || m.Version <= 0 || strings.TrimSpace(m.Env) == "" {
 		return BranchScope{}, fmt.Errorf("%w: missing enrollment, source environment or version ID", ErrBranchInput)
-	}
-	if _, ok := configuredBugAutomationAssignees(i.Config.BugAutomationAssignees)[m.Name]; !ok {
-		return BranchScope{}, fmt.Errorf("%w: current assignee is outside the pilot", ErrBranchInput)
 	}
 	person, ok, err := i.lookupUniqueMemberByName(ctx, issue.WorkspaceID, m.Name)
 	if err != nil {
@@ -202,6 +200,15 @@ func (i *Importer) BranchScope(ctx context.Context, issue db.Issue, repo string)
 	}
 	if !ok || (m.Schema == syndraBugV2 && (m.VerifiedMember != util.UUIDToString(person.UserID) || m.SyndraUserID == "")) {
 		return BranchScope{}, fmt.Errorf("%w: current assignee is missing or ambiguous", ErrBranchInput)
+	}
+	if _, pilot := configuredBugAutomationAssignees(i.Config.BugAutomationAssignees)[m.Name]; !m.Enabled || !pilot {
+		grant, active, err := ManualRepair(ctx, i.Queries, issue)
+		if err != nil {
+			return BranchScope{}, err
+		}
+		if !active || grant.MemberID != person.UserID || projectaccess.IsGuestRole(person.Role) {
+			return BranchScope{}, fmt.Errorf("%w: current assignee has not delegated this bug", ErrBranchInput)
+		}
 	}
 	key, err := canonicalBranchRepo(repo)
 	if err != nil {

@@ -214,6 +214,9 @@ cleared_user_bindings AS (
 cleared_binding_tokens AS (
     DELETE FROM channel_binding_token WHERE workspace_id = $1
 ),
+cleared_manual_repairs AS (
+    DELETE FROM local_syndra_manual_repair WHERE workspace_id=$1
+),
 cleared_syndra_topics AS (
     DELETE FROM local_syndra_feishu_issue_topic WHERE installation_id IN (SELECT ci.id FROM channel_installation ci WHERE ci.workspace_id=$1)
 ),

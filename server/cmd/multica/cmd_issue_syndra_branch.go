@@ -26,8 +26,10 @@ func init() {
 			repo, _ := cmd.Flags().GetString("repo")
 			candidates, _ := cmd.Flags().GetStringArray("candidate")
 			missing, _ := cmd.Flags().GetString("missing-decision")
+			pr, _ := cmd.Flags().GetString("test-pr")
+			head, _ := cmd.Flags().GetString("test-head")
 			var result map[string]any
-			err = client.PostJSON(ctx, "/api/issues/"+url.PathEscape(issue.ID)+"/syndra-branch", map[string]any{"repo": repo, "candidates": candidates, "missing_decision": missing}, &result)
+			err = client.PostJSON(ctx, "/api/issues/"+url.PathEscape(issue.ID)+"/syndra-branch", map[string]any{"repo": repo, "candidates": candidates, "missing_decision": missing, "test_pr": pr, "test_head": head}, &result)
 			if err != nil {
 				return err
 			}
@@ -35,6 +37,9 @@ func init() {
 		},
 	}
 	cmd.Flags().String("repo", "", "Verified remote repository URL")
+	cmd.Flags().String("test-pr", "", "Open version-to-test PR for the manual repair")
+	cmd.Flags().String("test-head", "", "Exact version commit proposed for test")
+	cmd.MarkFlagsRequiredTogether("test-pr", "test-head")
 	cmd.Flags().StringArray("candidate", nil, "Remote version branch to propose (repeatable)")
 	cmd.Flags().String("missing-decision", "", "Reopen a personal default whose confirmed branch no longer exists; pass its decision comment UUID")
 	_ = cmd.MarkFlagRequired("repo")

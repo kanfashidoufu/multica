@@ -61,6 +61,8 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 		Repo            string
 		Candidates      []string
 		MissingDecision string `json:"missing_decision"`
+		TestPR          string `json:"test_pr"`
+		TestHead        string `json:"test_head"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&in); err != nil {
 		writeError(w, 400, "invalid branch request")
@@ -84,7 +86,7 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 	// must not let a run started for the previous member use the new default.
 	if actorType == "agent" {
 		task, valid := h.taskFromRequestHeader(r)
-		if !valid || task.IssueID != bug.ID || task.AgentID != bug.AssigneeID || uuidToString(task.AgentID) != actorID || bug.AssigneeType.String != "agent" {
+		if !valid || task.IssueID != bug.ID || task.AgentID != bug.AssigneeID || uuidToString(task.AgentID) != actorID || bug.AssigneeType.String != "agent" || ((in.TestPR != "" || in.TestHead != "") && (task.Status != "running" || task.ChatSessionID.Valid)) {
 			writeError(w, 403, "not the assigned bug task")
 			return
 		}
@@ -111,6 +113,35 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := map[string]any{"scope": scope, "marker": scope.Marker()}
+	_, manual, err := externalissue.ManualRepair(ctx, h.Queries, bug)
+	if err != nil {
+		branchError(w, err)
+		return
+	}
+	if manual {
+		result["manual_repair"] = true
+	}
+	submit := in.TestPR != "" || in.TestHead != ""
+	if submit && (!manual || actorType != "agent" || r.Header.Get("X-Actor-Source") != "task_token") {
+		writeError(w, 403, "requires the assigned manual repair run")
+		return
+	}
+	resolved := func(state, branch, decision string) {
+		result["state"], result["branch"], result["decision_comment_id"] = state, branch, decision
+		if manual && branch == "test" {
+			writeError(w, 409, "choose a development branch distinct from test")
+			return
+		}
+		if submit {
+			review, e := h.registerManualTestReview(ctx, bug, scope, branch, decision, in.TestPR, in.TestHead)
+			if e != nil {
+				branchError(w, e)
+				return
+			}
+			result["test_review"] = review
+		}
+		writeJSON(w, 200, result)
+	}
 	// Only a member reply in this bug's current scope is an override. The
 	// parent binds the compact human reply to the repo/version on that turn.
 	branchOverride, id, err := h.syndraIssueBranchOverride(ctx, bug, scope)
@@ -123,8 +154,7 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 			branchError(w, err)
 			return
 		}
-		result["state"], result["branch"], result["decision_comment_id"] = "issue_override", branchOverride, id
-		writeJSON(w, 200, result)
+		resolved("issue_override", branchOverride, id)
 		return
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
@@ -182,8 +212,7 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 		result["reopened"] = true
 	}
 	if ticket.Status == "done" && branch != "" {
-		result["state"], result["branch"], result["decision_comment_id"] = "personal_default", branch, receipt
-		writeJSON(w, 200, result)
+		resolved("personal_default", branch, receipt)
 		return
 	}
 	if ticket.Status == "done" || ticket.Status == "cancelled" {

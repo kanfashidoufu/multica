@@ -48,8 +48,8 @@ def git(directory, *args):
 
 
 def run(args):
-    if len(args) not in (6, 8):
-        raise Refused("ensure ISSUE DIR BASE HEAD SHA TITLE BODY_FILE | proof ISSUE DIR BASE PR_URL SHA")
+    if len(args) not in (6, 7, 8):
+        raise Refused("ensure|ensure-test ISSUE DIR BASE HEAD SHA TITLE BODY_FILE | check-test ISSUE DIR test HEAD SHA PR_URL | proof ISSUE DIR BASE PR_URL SHA")
     op, issue, directory, base, selector, sha, *details = args
     if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", issue) or not re.fullmatch("[0-9a-f]{40}", sha):
         raise Refused("Expected the issue key and full tested commit SHA")
@@ -60,7 +60,9 @@ def run(args):
     repo = match[1].removesuffix(".git")
     git(directory, "check-ref-format", "refs/heads/" + base)
     payload = dict(issue=issue, operation=op, repo=repo, base=base, sha=sha)
-    if op == "ensure" and len(details) == 2:
+    if op in ("ensure", "ensure-test") and len(details) == 2:
+        if op == "ensure-test" and base != "test":
+            raise Refused("Expected test as the promotion target")
         git(directory, "check-ref-format", "refs/heads/" + selector)
         if selector == base or git(directory, "rev-parse", "HEAD") != sha:
             raise Refused("Expected a separate validated fix branch at the tested SHA")
@@ -70,6 +72,14 @@ def run(args):
         result = broker(dict(payload, head=selector, title=details[0], body=Path(details[1]).read_text(encoding="utf8")))
         if result["state"] != "open" or result["head_sha"] != sha or not re.fullmatch(re.escape(f"https://gitee.com/{repo}/pulls/")+r"[1-9][0-9]*", result["url"]):
             raise Refused("Unexpected PR creation receipt")
+        print(result["url"])
+    elif op == "check-test" and len(details) == 1 and base == "test":
+        match = re.fullmatch(re.escape(f"https://gitee.com/{repo}/pulls/")+r"([1-9][0-9]*)", details[0])
+        if not match:
+            raise Refused("PR URL does not belong to the checkout")
+        result = broker(dict(payload, number=int(match[1]), head=selector))
+        if result["url"] != details[0] or result["state"] != "open" or result["head_sha"] != sha:
+            raise Refused("Open PR or tested head changed")
         print(result["url"])
     elif op == "proof" and not details:
         match = re.fullmatch(re.escape(f"https://gitee.com/{repo}/pulls/")+r"([1-9][0-9]*)", selector)

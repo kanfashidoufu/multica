@@ -46,7 +46,7 @@ func (h *Handler) SyndraGiteePR(w http.ResponseWriter, r *http.Request) {
 	}
 	var p giteepr.GiteePRRequest
 	key := service.IssueIdentifier(ws.IssuePrefix, bug.Number)
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&p) != nil || !p.Valid(key) || !externalissue.ValidBranch(p.Base) || (p.Operation == "ensure" && !externalissue.ValidBranch(p.Head)) {
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&p) != nil || !p.Valid(key) || !externalissue.ValidBranch(p.Base) || (p.Operation != "proof" && !externalissue.ValidBranch(p.Head)) {
 		writeError(w, 400, "invalid PR request or task branch")
 		return
 	}
@@ -65,7 +65,19 @@ func (h *Handler) SyndraGiteePR(w http.ResponseWriter, r *http.Request) {
 		}
 		base, _, err = externalissue.ConfirmedBranch(ctx, h.Queries, ticket, scope)
 	}
-	if err != nil || base != p.Base {
+	target := p.Base
+	testPR := p.Operation == "ensure-test" || p.Operation == "check-test"
+	if testPR || base == "test" {
+		_, active, e := externalissue.ManualRepair(ctx, h.Queries, bug)
+		if e != nil || (testPR && !active) || (active && base == "test") {
+			writeError(w, 403, "test promotion requires a manual repair and a distinct confirmed version branch")
+			return
+		}
+	}
+	if testPR {
+		target = p.Head
+	}
+	if err != nil || base != target {
 		writeError(w, 409, "base is not the current confirmed version branch")
 		return
 	}

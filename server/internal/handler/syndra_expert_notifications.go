@@ -164,10 +164,11 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 	if err != nil {
 		return err
 	}
+	var deliveredID string
 	send := func(thread bool) error {
 		target := lark.ReplyTarget{MessageID: root, InThread: thread}
 		if rich {
-			_, err := h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, ReplyTarget: target, Markdown: content, IdempotencyKey: msg.InboxItemID})
+			deliveredID, err = h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, ReplyTarget: target, Markdown: content, IdempotencyKey: msg.InboxItemID})
 			return err
 		}
 		text := content
@@ -177,7 +178,7 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 				text = "这个 Bug 已重新打开，并重新指派给你，请继续处理。"
 			}
 		}
-		_, err := h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, ReplyTarget: target, Text: text, IdempotencyKey: msg.InboxItemID})
+		deliveredID, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, ReplyTarget: target, Text: text, IdempotencyKey: msg.InboxItemID})
 		return err
 	}
 	err = send(true)
@@ -194,8 +195,13 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 			next, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Text: content, IdempotencyKey: msg.InboxItemID})
 		}
 		if err == nil && next != "" {
+			deliveredID = next
 			_, err = h.DB.Exec(ctx, `UPDATE local_syndra_feishu_issue_topic SET root_message_id=$1 WHERE installation_id=$2 AND member_id=$3 AND issue_id=$4 AND recipient_type=$5 AND recipient_id=$6 AND root_message_id=$7`, next, selected.ID, user, bug.ID, idType, recipient, root)
 		}
+	}
+	var review struct{ Reason, Repo, Code string }
+	if err == nil && deliveredID != "" && json.Unmarshal(msg.Details, &review) == nil && review.Reason == "syndra_test_review" {
+		err = h.Queries.RecordManualReviewMessage(ctx, db.RecordManualReviewMessageParams{WorkspaceID: ws, IssueID: bug.ID, MemberID: user, AgentID: selected.AgentID, Installation: uuidToString(selected.ID), Message: deliveredID, Repo: review.Repo, Code: review.Code})
 	}
 	return err
 }

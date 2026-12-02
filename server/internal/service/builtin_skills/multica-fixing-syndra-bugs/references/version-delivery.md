@@ -114,6 +114,9 @@ verified, require human integration help instead of reporting success.
 
 ## Promote the confirmed version to `test`
 
+This direct promotion is for automatic pilot runs only. For an owner-delegated
+run, use [manual test review](manual-test.md) instead, including after a restart.
+
 After version delivery is proven, use a fresh isolated integration checkout. Do
 not switch the task worktree onto a shared branch. Fetch both remote branches
 and merge the version tip into `test`:

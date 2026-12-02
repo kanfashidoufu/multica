@@ -503,6 +503,9 @@ cleared_task_context_receipts AS (
 cleared_syndra_topics AS (
     DELETE FROM local_syndra_feishu_issue_topic WHERE issue_id IN (SELECT target.id FROM target)
 ),
+cleared_manual_repairs AS (
+    DELETE FROM local_syndra_manual_repair WHERE issue_id IN (SELECT target.id FROM target)
+),
 cleared_description_collab_state AS (
     DELETE FROM issue_description_collab_state WHERE issue_id IN (SELECT target.id FROM target)
 ),

@@ -370,6 +370,56 @@ func TestSyndraSkillResourcesAreReachable(t *testing.T) {
 	}
 }
 
+func TestManualTestPromotionRequiresCurrentApproval(t *testing.T) {
+	dir := t.TempDir()
+	repo, remote, sha := syndraTestRepo(t)
+	syndraGit(t, "-C", repo, "remote", "set-url", "origin", "git@github.com:example/repo.git")
+	syndraGit(t, "-C", remote, "update-ref", "refs/heads/version_wn", sha)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	log := filepath.Join(dir, "merged")
+	t.Setenv("PROMOTION_LOG", log)
+	t.Setenv("TEST_VERSION_SHA", sha)
+	for name, body := range map[string]string{
+		"gh": `#!/bin/sh
+case "$2" in
+  view) printf '{"state":"OPEN","baseRefName":"test","headRefName":"version_wn","headRefOid":"%s","isCrossRepository":false}' "$TEST_VERSION_SHA";;
+  merge) echo "$*" >> "$PROMOTION_LOG";;
+  *) exit 2;;
+esac`,
+		"multica": `#!/bin/sh
+printf '{"manual_repair":true,"branch":"version_wn","test_review":{"approved":%s,"sha":"%s","url":"https://github.com/example/repo/pull/7"}}' "$TEST_APPROVED" "$TEST_VERSION_SHA"`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := syndraSkillScript(t, "manual-test.sh")
+	run := func() error {
+		cmd := exec.Command("bash", script, "QTB-42", repo, "version_wn", "https://github.com/example/repo/pull/7", sha, "github-merge")
+		return cmd.Run()
+	}
+	t.Setenv("TEST_APPROVED", "false")
+	if run() == nil {
+		t.Fatal("merged without approval")
+	}
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatal("issued provider merge without approval")
+	}
+	t.Setenv("TEST_APPROVED", "true")
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	want := "pr merge https://github.com/example/repo/pull/7 --match-head-commit " + sha + " --merge\n"
+	if data, err := os.ReadFile(log); err != nil || string(data) != want {
+		t.Fatalf("missing pinned merge: %s %v", data, err)
+	}
+	syndraGit(t, "-C", repo, "commit", "--allow-empty", "-m", "next fix")
+	syndraGit(t, "-C", repo, "push", "origin", "HEAD:refs/heads/version_wn")
+	if run() == nil {
+		t.Fatal("approved old head after version advanced")
+	}
+}
+
 func TestSyndraGiteeHelperUsesOnlyActiveLocalDaemon(t *testing.T) {
 	script := syndraSkillScript(t, "gitee-pr.py")
 	python, err := exec.LookPath("python3")
@@ -415,6 +465,60 @@ func TestSyndraGiteeHelperUsesOnlyActiveLocalDaemon(t *testing.T) {
 	}
 	if _, err := run(); err == nil || calls != 1 {
 		t.Fatal("inactive turn used host authorization")
+	}
+}
+
+func TestSyndraManualGiteePromotionPreservesRemoteUntilConsent(t *testing.T) {
+	repo, remote, base := syndraTestRepo(t)
+	syndraGit(t, "-C", repo, "remote", "set-url", "origin", "git@gitee.com:example/repo.git")
+	syndraGit(t, "-C", remote, "update-ref", "refs/heads/test", base)
+	syndraGit(t, "-C", repo, "commit", "--allow-empty", "-m", "validated fix")
+	sha := syndraGit(t, "-C", repo, "rev-parse", "HEAD")
+	syndraGit(t, "-C", repo, "push", "origin", "HEAD:refs/heads/version_wn")
+	const pr = "https://gitee.com/example/repo/pulls/7"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Operation, Repo, Base, Head, SHA string
+			Number                           int
+		}
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil || p.Operation != "check-test" || p.Repo != "example/repo" || p.Base != "test" || p.Head != "version_wn" || p.SHA != sha || p.Number != 7 {
+			t.Errorf("unexpected PR check: %+v", p)
+		}
+		json.NewEncoder(w).Encode(map[string]string{"state": "open", "head_sha": sha, "url": pr})
+	}))
+	defer srv.Close()
+	t.Setenv("MULTICA_DAEMON_PORT", strings.TrimPrefix(srv.URL, "http://127.0.0.1:"))
+	t.Setenv("MULTICA_TASK_ENV_FILE", "")
+	t.Setenv("MULTICA_TOKEN", "mat_fixture")
+	script := syndraSkillScript(t, "manual-test.sh")
+	dir := filepath.Dir(script)
+	b, err := os.ReadFile(syndraSkillScript(t, "gitee-pr.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "gitee-pr.py"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REVIEW_SHA", sha)
+	if err = os.WriteFile(filepath.Join(dir, "multica"), []byte(`#!/bin/sh
+printf '{"manual_repair":true,"branch":"version_wn","test_review":{"approved":%s,"sha":"%s","url":"https://gitee.com/example/repo/pulls/7"}}' "$CONSENT" "$REVIEW_SHA"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func() *exec.Cmd {
+		return exec.Command("bash", script, "QTB-42", repo, "version_wn", pr, sha, "gitee-allowed-push")
+	}
+	t.Setenv("CONSENT", "false")
+	if run().Run() == nil || syndraGit(t, "-C", remote, "rev-parse", "refs/heads/test") != base {
+		t.Fatal("advanced test without approval")
+	}
+	t.Setenv("CONSENT", "true")
+	if out, err := run().CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if syndraGit(t, "-C", remote, "rev-parse", "refs/heads/test") != sha {
+		t.Fatal("test missing the approved version")
 	}
 }
 

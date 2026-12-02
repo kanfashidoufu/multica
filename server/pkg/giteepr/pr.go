@@ -37,6 +37,10 @@ func (p GiteePRRequest) Valid(key string) bool {
 		return false
 	}
 	switch p.Operation {
+	case "ensure-test":
+		return p.Head != "" && p.Base == "test" && p.Head != p.Base && strings.TrimSpace(p.Title) != "" && len(p.Title) <= 512 && len(p.Body) <= 24000
+	case "check-test":
+		return p.Number > 0 && p.Base == "test" && p.Head != "" && p.Head != p.Base
 	case "ensure":
 		// A repair run may propose only its own task branch, never open a PR
 		// on somebody else's arbitrary ref with the service credential.
@@ -149,7 +153,7 @@ func RunOnHost(ctx context.Context, p GiteePRRequest, key string) (GiteePRResult
 func operate(p GiteePRRequest, call func(string, string, any, any) error) (GiteePRResult, error) {
 	var out GiteePRResult
 	var pr giteePull
-	if p.Operation == "ensure" {
+	if p.Operation == "ensure" || p.Operation == "ensure-test" {
 		v := url.Values{"state": {"open"}, "head": {p.Head}, "base": {p.Base}, "per_page": {"100"}}
 		var rows []giteePull
 		if err := call("GET", "/pulls?"+v.Encode(), nil, &rows); err != nil {
@@ -185,7 +189,10 @@ func operate(p GiteePRRequest, call func(string, string, any, any) error) (Gitee
 		if err := call("GET", "/pulls/"+strconv.Itoa(p.Number), nil, &pr); err != nil {
 			return out, err
 		}
-		if pr.Number != p.Number || pr.State != "merged" || pr.MergedAt == "" {
+		if p.Operation == "check-test" && (pr.Number != p.Number || pr.State != "open" || pr.Head.Ref != p.Head) {
+			return out, errors.New("not the proposed open test PR")
+		}
+		if p.Operation == "proof" && (pr.Number != p.Number || pr.State != "merged" || pr.MergedAt == "") {
 			return out, errors.New("Gitee has not confirmed the PR is merged")
 		}
 	}

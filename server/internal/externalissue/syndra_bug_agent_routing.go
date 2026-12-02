@@ -151,6 +151,22 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 	if err != nil {
 		return current, db.Issue{}, nil, err
 	}
+	grant, manual, err := ManualRepair(ctx, q, current)
+	if err != nil {
+		return current, db.Issue{}, nil, err
+	}
+	var grantScope manualScope
+	manual = manual && !source.terminalBySyndra && reviewer.UserID == grant.MemberID && assignment.FallbackReason == "" &&
+		json.Unmarshal(grant.SourceScope, &grantScope) == nil && grantScope.matches(encoded)
+	revoked := grant.IssueID.Valid && !manual
+	if revoked {
+		if err = q.ForgetManualBugRepair(ctx, db.ForgetManualBugRepairParams{WorkspaceID: current.WorkspaceID, IssueID: current.ID}); err != nil {
+			return current, db.Issue{}, nil, err
+		}
+	} else if manual {
+		status = current.Status
+		description += manualAcceptance
+	}
 	updated, err := q.UpdateIssueFromExternalSync(ctx, db.UpdateIssueFromExternalSyncParams{
 		Title: title, Description: util.StrToText(description), Status: status,
 		Priority: priority, Metadata: encoded, ID: current.ID, WorkspaceID: current.WorkspaceID,
@@ -160,8 +176,8 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 	}
 	// Enrolled issues keep their execution owner; the source human is mirrored
 	// in metadata and drives branch confirmation and review handoff.
-	repairable := assignment.DeveloperAgentID.Valid && bugStatusStartsDevelopment(source.status) && bugStatusStartsDevelopment(status) && i.IssueService.TaskService != nil
-	if !bugAutomationEnrolled(current.Metadata) && reviewer.UserID.Valid && !(repairable && current.AssigneeType.String == "agent") &&
+	repairable := !manual && assignment.DeveloperAgentID.Valid && bugStatusStartsDevelopment(source.status) && bugStatusStartsDevelopment(status) && i.IssueService.TaskService != nil
+	if !manual && !bugAutomationEnrolled(current.Metadata) && reviewer.UserID.Valid && (revoked || !(repairable && current.AssigneeType.String == "agent")) &&
 		(current.AssigneeID != reviewer.UserID || current.AssigneeType.String != "member") {
 		hidden, err := projectaccess.ForMember(ctx, q, reviewer)
 		if err != nil {
@@ -184,13 +200,22 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 	var cancelled []db.AgentTaskQueue
 	var handoff db.InboxItem
 	handoffChanged := !source.terminalBySyndra && bugAutomationEnrolled(current.Metadata) && sourceBranchScopeChanged(current.Metadata, encoded)
-	if source.terminalBySyndra {
+	if source.terminalBySyndra || revoked {
 		// This source command stops work, unlike an ordinary Multica status edit.
 		// Settle the cancellations in the same transaction as the mirror write.
-		if err = q.DisableIssueWakeups(ctx, updated.ID); err != nil {
-			return current, db.Issue{}, nil, err
+		if source.terminalBySyndra {
+			if err = q.DisableIssueWakeups(ctx, updated.ID); err != nil {
+				return current, db.Issue{}, nil, err
+			}
+			cancelled, err = q.CancelAgentTasksByIssue(ctx, updated.ID)
+		} else {
+			cancelled, err = cancelBranchWaits(ctx, tx, current, "")
+			if err == nil {
+				var runs []db.AgentTaskQueue
+				runs, err = q.CancelManualBugRuns(ctx, db.CancelManualBugRunsParams{IssueID: current.ID, AgentID: grant.AgentID, OriginatorUserID: grant.MemberID})
+				cancelled = append(cancelled, runs...)
+			}
 		}
-		cancelled, err = q.CancelAgentTasksByIssue(ctx, updated.ID)
 		if err != nil {
 			return current, db.Issue{}, nil, err
 		}
