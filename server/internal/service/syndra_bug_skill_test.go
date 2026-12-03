@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/multica-ai/multica/server/pkg/agent"
@@ -427,9 +428,9 @@ printf '{"branch":"v3_整合","decision_comment_id":"branch-id","code_review":{"
 	if err := os.WriteFile(body, []byte("verified"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	calls := 0
+	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
+		calls.Add(1)
 		var p map[string]any
 		if r.URL.Path != "/repo/syndra-gitee-pr" || r.Header.Get("Authorization") != "Bearer mat_this_turn" || json.NewDecoder(r.Body).Decode(&p) != nil || p["repo"] != "example/work" || p["base"] != "v3_整合" || p["head"] != "bug/QTB-1980-fix" || p["sha"] != sha || p["body"] != "verified" {
 			t.Error("wrong repair request")
@@ -456,7 +457,7 @@ printf '{"branch":"v3_整合","decision_comment_id":"branch-id","code_review":{"
 		return exec.Command(python, script, "ensure", "QTB-1980", dir, "v3_整合", "bug/QTB-1980-fix", sha, "fix", body).CombinedOutput()
 	}
 	t.Setenv("FIXTURE_ACTION", "revise")
-	if _, err := run(); err == nil || calls != 0 {
+	if _, err := run(); err == nil || calls.Load() != 0 {
 		t.Fatal("pushed without a target decision")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "pushes")); !os.IsNotExist(err) {
@@ -469,7 +470,7 @@ printf '{"branch":"v3_整合","decision_comment_id":"branch-id","code_review":{"
 	if err := agent.ClearTaskEnvFile(overlay); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := run(); err == nil || calls != 2 {
+	if _, err := run(); err == nil || calls.Load() != 2 {
 		t.Fatal("inactive turn used host authorization")
 	}
 	if data, _ := os.ReadFile(filepath.Join(dir, "pushes")); string(data) != "push\n" {
