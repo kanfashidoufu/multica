@@ -3,6 +3,7 @@ package notifications
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -319,16 +321,24 @@ func (d *Dispatcher) backoff(retryCount int32) time.Duration {
 }
 
 func (d *Dispatcher) channelMuted(ctx context.Context, workspaceID, userID pgtype.UUID, notifType, channel string) (bool, error) {
-	group := notifTypeToGroup[notifType]
+	return ChannelGroupMuted(ctx, d.queries, workspaceID, userID, notifTypeToGroup[notifType], channel)
+}
+
+// ChannelGroupMuted applies the same per-channel preference to proactive
+// deliveries that do not originate from an inbox item.
+func ChannelGroupMuted(ctx context.Context, q *db.Queries, workspaceID, userID pgtype.UUID, group, channel string) (bool, error) {
 	if group == "" {
 		return false, nil
 	}
-	pref, err := d.queries.GetNotificationPreference(ctx, db.GetNotificationPreferenceParams{
+	pref, err := q.GetNotificationPreference(ctx, db.GetNotificationPreferenceParams{
 		WorkspaceID: workspaceID,
 		UserID:      userID,
 	})
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(pref.Preferences, &raw); err != nil {

@@ -148,7 +148,7 @@ func (i *Importer) DelegateManualRepair(ctx context.Context, original db.Issue, 
 		return err
 	}
 	enqueue := func() error {
-		_, err := i.IssueService.TaskService.EnqueueAssignedIssueTask(ctx, target, user, apply)
+		_, err := i.IssueService.TaskService.EnqueueAssignedIssueTask(ctx, target, user, "", apply)
 		return err
 	}
 	err := enqueue()

@@ -80,6 +80,8 @@ The first line becomes the title and the rest becomes the description. Sending `
 
 ### Syndra Bugs in `qtb-fe`
 
+When an automatic repair actually starts, the expert posts a short update in the Bug’s Feishu topic. An assignment or a queued run alone does not trigger it.
+
 A Bug outside the automatic pilot does not start when you receive its notification. As the current Syndra assignee, reply `帮我修一下` in its topic, or DM `帮我修 QTB-123`. The expert delivers the fix to your confirmed version branch and opens a PR to `test`. Quote the review question and reply `同意` to approve that PR and commit. A new commit needs fresh approval.
 
 The expert bot sends progress and blocker notifications alongside the existing workspace notifications. In a private chat, tell the Bug repair expert which branch you want in your own words. It checks your pending Bugs and asks if the choice is ambiguous. The shortcut `确认分支 <issue-key> [repo] <branch>` also accepts a linked issue label and an unambiguous short repo name. Confirmation resumes the original Bug. Plain replies and short branch confirmations arrive as text messages. Replies with Markdown retain their formatting, including links, lists and inline code.

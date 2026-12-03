@@ -83,6 +83,9 @@ func TestSyndraManualFeishuRepairAndTestReview(t *testing.T) {
 	if runs() != 1 {
 		t.Fatal("duplicate manual dispatch")
 	}
+	if f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND context ? 'assignment_source'", bug) != 0 {
+		t.Fatal("manual delegation marked as automatic repair")
+	}
 	var task string
 	f.QueryRow(t, "SELECT id::text FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND originator_user_id=$3", bug, expert, testUserID).Scan(&task)
 	f.Exec(t, "UPDATE agent_task_queue SET status='running' WHERE id=$1", task)

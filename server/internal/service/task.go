@@ -1288,11 +1288,16 @@ func (s *TaskService) EnqueueTaskForIssueByActor(ctx context.Context, issue db.I
 
 // EnqueueAssignedIssueTask commits a conditional assignment and its first run
 // together. No worker sees the assignment's run before its evidence is saved.
-func (s *TaskService) EnqueueAssignedIssueTask(ctx context.Context, issue db.Issue, actor pgtype.UUID, assign func(*db.Queries) error) (db.AgentTaskQueue, error) {
+func (s *TaskService) EnqueueAssignedIssueTask(ctx context.Context, issue db.Issue, actor pgtype.UUID, source string, assign func(*db.Queries) error) (db.AgentTaskQueue, error) {
 	if s.TxStarter == nil || assign == nil {
 		return db.AgentTaskQueue{}, errors.New("transactional assignment required")
 	}
-	return s.enqueueIssueTaskWithCommentPlan(ctx, issue, pgtype.UUID{}, nil, false, "", actor, pgtype.UUID{}, pgtype.Timestamptz{}, OriginDerived, false, assign)
+	return s.enqueueIssueTaskWithCommentPlan(ctx, issue, pgtype.UUID{}, nil, false, "", actor, pgtype.UUID{}, pgtype.Timestamptz{}, OriginDerived, false, &taskAssignment{source, assign})
+}
+
+type taskAssignment struct {
+	source string
+	apply  func(*db.Queries) error
 }
 
 // EnqueueTaskForIssueWithHandoff is the backward-compatible assign/promote
@@ -1352,7 +1357,7 @@ func (s *TaskService) enqueueIssueTask(ctx context.Context, issue db.Issue, trig
 	return s.enqueueIssueTaskWithCommentPlan(ctx, issue, triggerCommentID, nil, forceFreshSession, handoffNote, actorUserID, rerunOfTaskID, fireAt, origin, false, nil)
 }
 
-func (s *TaskService) enqueueIssueTaskWithCommentPlan(ctx context.Context, issue db.Issue, triggerCommentID pgtype.UUID, coalescedCommentIDs []pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID, rerunOfTaskID pgtype.UUID, fireAt pgtype.Timestamptz, origin RunOrigin, freshRerun bool, assign func(*db.Queries) error) (db.AgentTaskQueue, error) {
+func (s *TaskService) enqueueIssueTaskWithCommentPlan(ctx context.Context, issue db.Issue, triggerCommentID pgtype.UUID, coalescedCommentIDs []pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID, rerunOfTaskID pgtype.UUID, fireAt pgtype.Timestamptz, origin RunOrigin, freshRerun bool, assign *taskAssignment) (db.AgentTaskQueue, error) {
 	if !issue.AssigneeID.Valid {
 		slog.Error("task enqueue failed", "issue_id", util.UUIDToString(issue.ID), "error", "issue has no assignee")
 		return db.AgentTaskQueue{}, fmt.Errorf("issue has no assignee")
@@ -1427,7 +1432,8 @@ func (s *TaskService) enqueueIssueTaskWithCommentPlan(ctx context.Context, issue
 			if _, err := q.LockAgentForTaskEnqueue(ctx, agent.ID); err != nil {
 				return db.AgentTaskQueue{}, err
 			}
-			if err := assign(q); err != nil {
+			createParams.AssignmentSource = pgtype.Text{String: assign.source, Valid: assign.source != ""}
+			if err := assign.apply(q); err != nil {
 				return db.AgentTaskQueue{}, err
 			}
 		}

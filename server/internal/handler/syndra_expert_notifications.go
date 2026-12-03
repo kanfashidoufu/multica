@@ -64,6 +64,10 @@ func (c SyndraExpertNotifications) MatchesIssue(ctx context.Context, workspace, 
 }
 
 func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.NotificationMessage) error {
+	return c.send(ctx, msg, msg.InboxItemID, nil)
+}
+
+func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.NotificationMessage, deliveryKey string, start *repairStartNotice) error {
 	h := c.Handler
 	ws, user := parseUUID(msg.WorkspaceID), parseUUID(msg.RecipientUserID)
 	id, err := util.ParseUUID(msg.IssueID)
@@ -80,6 +84,12 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 	bug, err := h.Queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{WorkspaceID: ws, ID: id})
 	if err != nil {
 		return err
+	}
+	if start != nil {
+		valid, err := c.currentRepairStart(ctx, bug, *start)
+		if err != nil || !valid {
+			return err
+		}
 	}
 	member, err := h.Queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{WorkspaceID: ws, UserID: user})
 	if err != nil {
@@ -123,6 +133,9 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 	if !selected.ID.Valid {
 		return errors.New("no active Feishu bug expert installation")
 	}
+	if start != nil && selected.AgentID != start.agent {
+		return nil
+	}
 	binding, err := h.Queries.FindChannelBindingForMemberOnAgentInstallation(ctx, db.FindChannelBindingForMemberOnAgentInstallationParams{
 		WorkspaceID: ws, MulticaUserID: user, ChannelType: string(channel.TypeFeishu), AgentID: selected.AgentID,
 	})
@@ -155,7 +168,13 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 	}
 	body, issueURL := msg.Body, msg.URL
 	msg.Body, msg.URL = "", ""
-	content, rich := lark.FormatExpertNotification(enterpriseLark.NotificationText(msg), body, issueURL)
+	var content string
+	var rich bool
+	if start != nil {
+		content = fmt.Sprintf("我已开始排查 %s。需要你选分支，或有修复结果时，我会在这里告诉你。", msg.IssueIdentifier)
+	} else {
+		content, rich = lark.FormatExpertNotification(enterpriseLark.NotificationText(msg), body, issueURL)
+	}
 	root, err := h.expertIssueRoot(ctx, selected.ID, user, bug.ID, idType, recipient, func(key string) (string, error) {
 		card := lark.ExpertTopicCard(msg.IssueIdentifier, bug.Title, bug.Metadata, issueURL)
 		card.InstallationID, card.RecipientIDType, card.RecipientID, card.IdempotencyKey = creds, idType, recipient, key
@@ -168,7 +187,7 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 	send := func(thread bool) error {
 		target := lark.ReplyTarget{MessageID: root, InThread: thread}
 		if rich {
-			deliveredID, err = h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, ReplyTarget: target, Markdown: content, IdempotencyKey: msg.InboxItemID})
+			deliveredID, err = h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, ReplyTarget: target, Markdown: content, IdempotencyKey: deliveryKey})
 			return err
 		}
 		text := content
@@ -178,7 +197,7 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 				text = "这个 Bug 已重新打开，并重新指派给你，请继续处理。"
 			}
 		}
-		deliveredID, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, ReplyTarget: target, Text: text, IdempotencyKey: msg.InboxItemID})
+		deliveredID, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, ReplyTarget: target, Text: text, IdempotencyKey: deliveryKey})
 		return err
 	}
 	err = send(true)
@@ -190,9 +209,9 @@ func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.N
 		// to the already verified member and use that message as the new root.
 		var next string
 		if rich {
-			next, err = h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Markdown: content, IdempotencyKey: msg.InboxItemID})
+			next, err = h.LarkAPIClient.SendMarkdownCard(ctx, lark.SendMarkdownCardParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Markdown: content, IdempotencyKey: deliveryKey})
 		} else {
-			next, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Text: content, IdempotencyKey: msg.InboxItemID})
+			next, err = h.LarkAPIClient.SendTextMessage(ctx, lark.SendTextParams{InstallationID: creds, RecipientIDType: idType, RecipientID: recipient, Text: content, IdempotencyKey: deliveryKey})
 		}
 		if err == nil && next != "" {
 			deliveredID = next

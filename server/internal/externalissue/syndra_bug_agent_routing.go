@@ -29,6 +29,24 @@ const bugAutomationPilotAssignee = "王宁"
 const bugAutomationMetadataKey = "multica_bug_automation"
 
 const BugExpertName = "bug修复专家"
+const AutoRepairRunSource = "syndra_auto_repair"
+
+// A run's original human is not necessarily the current Syndra assignee by
+// the time a delayed notification is delivered.
+func (i *Importer) IsAutoRepairRecipient(ctx context.Context, bug db.Issue, user pgtype.UUID) (bool, error) {
+	var m struct {
+		mirroredBranchOwner
+		Fallback string `json:"bug_assignee_fallback_reason"`
+	}
+	if !user.Valid || !IsSyndraBug(bug) || !bugAutomationEnrolled(bug.Metadata) || json.Unmarshal(bug.Metadata, &m) != nil || m.Fallback != "" {
+		return false, nil
+	}
+	if m.Schema == syndraBugV2 {
+		return m.SyndraUserID != "" && m.VerifiedMember == util.UUIDToString(user), nil
+	}
+	member, ok, err := i.lookupUniqueMemberByName(ctx, bug.WorkspaceID, m.Name)
+	return ok && member.UserID == user, err
+}
 
 // SyndraAssignmentInboxID identifies the member assignment already announced
 // by an import; SyndraReopenAssignmentDetail links only the reopening pair.
@@ -399,7 +417,7 @@ func (i *Importer) routeBugToExpert(ctx context.Context, original db.Issue, assi
 	target := original
 	target.AssigneeType, target.AssigneeID = util.StrToText("agent"), assignment.DeveloperAgentID
 	var updated db.Issue
-	task, err := i.IssueService.TaskService.EnqueueAssignedIssueTask(ctx, target, assignment.Reviewer.UserID, func(q *db.Queries) error {
+	task, err := i.IssueService.TaskService.EnqueueAssignedIssueTask(ctx, target, assignment.Reviewer.UserID, AutoRepairRunSource, func(q *db.Queries) error {
 		current, err := q.LockIssueForDescriptionUpdate(ctx, db.LockIssueForDescriptionUpdateParams{ID: original.ID, WorkspaceID: original.WorkspaceID})
 		if err != nil {
 			return err

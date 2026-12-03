@@ -350,6 +350,7 @@ LIMIT @page_limit;
 -- existing callers omit it and continue to insert queued tasks.
 -- Lock the selected agent tuple so a rebind that commits during the owner-fence
 -- wait refreshes the runtime used by INSERT. Materialize that locked route once.
+-- A tagged assignment carries its original run ID across automatic retries.
 WITH enqueue_agent AS MATERIALIZED (
     SELECT a.id, COALESCE(a.runtime_id, sqlc.narg(runtime_id)::uuid) AS runtime_id
     FROM agent a
@@ -386,6 +387,9 @@ SELECT
     END || CASE
         WHEN sqlc.narg(workflow_handoff_revision)::bigint IS NOT NULL
         THEN jsonb_build_object('workflow_handoff_revision', sqlc.narg(workflow_handoff_revision)::bigint)
+        ELSE '{}'::jsonb
+    END || CASE WHEN sqlc.narg(assignment_source)::text IS NOT NULL
+        THEN jsonb_build_object('assignment_source', sqlc.narg(assignment_source)::text, 'assignment_root_id', sqlc.narg(id)::uuid)
         ELSE '{}'::jsonb
     END, '{}'::jsonb),
     sqlc.narg(originator_user_id),
