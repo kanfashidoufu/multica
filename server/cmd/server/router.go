@@ -707,13 +707,14 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				// it on the ResolverSet when it can actually deliver, so a
 				// pre-outbound deployment pays no reply-goroutine cost.
 				replier := lark.NewLarkOutcomeReplier(lark.OutcomeReplierConfig{
-					IssueTarget: h.ExpertCreatedIssueTarget,
-					APIClient:   larkClient,
-					BindingSvc:  h.LarkBindingTokens,
-					Credentials: installSvc,
-					Queries:     queries,
-					AppURL:      appURLFromEnv(),
-					Logger:      slog.Default(),
+					BindingTopicHint: h.SyndraBindingTopicHint,
+					IssueTarget:      h.ExpertCreatedIssueTarget,
+					APIClient:        larkClient,
+					BindingSvc:       h.LarkBindingTokens,
+					Credentials:      installSvc,
+					Queries:          queries,
+					AppURL:           appURLFromEnv(),
+					Logger:           slog.Default(),
 				})
 				var resolverReplier lark.OutcomeReplier
 				if larkClient.IsConfigured() {
@@ -747,6 +748,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					cs, feishuSession, auditLogger, resolverReplier, typingIndicator, mediaResolver,
 				)
 				feishuResolvers.VerifiedCommand = h.SyndraFeishuCommand
+				feishuResolvers.Identity = handler.SyndraFeishuIdentity{Handler: h, Next: feishuResolvers.Identity}
 				feishuResolvers.ResolveIssueReply = h.SyndraFeishuIssueReply
 				channelRouter.Register(channel.TypeFeishu, feishuResolvers)
 				slog.Info("lark inbound pipeline wired", "connector", connectorLabel)
@@ -2295,6 +2297,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			r.Route("/api/issues", func(r chi.Router) {
 				r.Get("/syndra-feishu-branches", h.SyndraFeishuConversation)
 				r.Post("/syndra-feishu-branches", h.SyndraFeishuConversation)
+				r.Get("/syndra-feishu-repair", h.SyndraFeishuRepair)
+				r.Post("/syndra-feishu-repair", h.SyndraFeishuRepair)
 				r.Post("/table/groups", h.ListIssueTableGroups)
 				r.Post("/table/rows", h.ListIssueTableRows)
 				r.Post("/table/facets", h.ListIssueTableFacets)

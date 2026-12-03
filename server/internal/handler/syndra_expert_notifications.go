@@ -219,8 +219,8 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 		}
 	}
 	var review struct{ Reason, Repo, Code string }
-	if err == nil && deliveredID != "" && json.Unmarshal(msg.Details, &review) == nil && review.Reason == "syndra_test_review" {
-		err = h.Queries.RecordManualReviewMessage(ctx, db.RecordManualReviewMessageParams{WorkspaceID: ws, IssueID: bug.ID, MemberID: user, AgentID: selected.AgentID, Installation: uuidToString(selected.ID), Message: deliveredID, Repo: review.Repo, Code: review.Code})
+	if err == nil && deliveredID != "" && json.Unmarshal(msg.Details, &review) == nil && review.Reason == "syndra_code_review" {
+		err = h.Queries.LinkBugCodeReviewMessage(ctx, db.LinkBugCodeReviewMessageParams{WorkspaceID: ws, IssueID: bug.ID, MemberID: user, InstallationID: selected.ID, MessageID: pgtype.Text{String: deliveredID, Valid: true}, Repo: review.Repo, Code: review.Code})
 	}
 	return err
 }

@@ -18,9 +18,10 @@ import (
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
+	"github.com/multica-ai/multica/server/pkg/giteepr"
 )
 
-const ExpertWorkspace = "qtb-fe"
+const ExpertWorkspace = giteepr.ExpertWorkspace
 
 // A short name is only a selector. A write still elects one authenticated
 // scope across all of the member's eligible waits before saving the receipt.

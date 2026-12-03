@@ -148,9 +148,9 @@ func TestBugAutomationImportPilotAndRepeatedSync(t *testing.T) {
 				t.Fatal("pilot task lost agent or accountable human")
 			}
 			if !strings.Contains(issue.Description.String, bugAutomationAcceptance) ||
-				!strings.Contains(issue.Description.String, "合入 test") ||
-				!strings.Contains(issue.Description.String, "验证失败时提交当前修复快照") {
-				t.Fatal("missing CI and integration acceptance criteria")
+				!strings.Contains(issue.Description.String, "qtb-local-code-review") ||
+				!strings.Contains(issue.Description.String, "不自动合并") {
+				t.Fatal("missing review and publication policy")
 			}
 			_, err = q.UpdateIssueStatus(ctx, db.UpdateIssueStatusParams{ID: issue.ID, WorkspaceID: issue.WorkspaceID, Status: "blocked"})
 			if err != nil {

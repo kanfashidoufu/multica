@@ -37,7 +37,7 @@ Les nouvelles connexions ne sont actuellement ouvertes qu'à Feishu en Chine con
 
 ## Première utilisation
 
-La première fois qu'un membre écrit au bot, il reçoit un lien d'association de compte :
+Pour la plupart des bots, le membre reçoit un lien d’association lors de son premier message :
 
 <Steps>
 <Step>
@@ -80,9 +80,13 @@ La première ligne devient le titre et le reste la description. Envoyer `/issue`
 
 ### Bugs Syndra dans `qtb-fe`
 
+En privé, l’expert associe automatiquement l’expéditeur si son identité Feishu correspond sans ambiguïté à un membre existant. Sinon, il indique dans le fil où trouver la carte de liaison. Mentionner une branche dans la demande de correction n’autorise pas la création d’une PR.
+
 Lorsque la réparation automatique démarre, l’expert vous prévient dans le fil du bug. Une attribution ou une mise en file d’attente ne déclenche pas ce message.
 
-Hors du pilote automatique, seule une demande du responsable Syndra lance la réparation : répondez `帮我修一下` dans le fil du bug, ou envoyez `帮我修 QTB-123` en privé. Après livraison dans la branche de version confirmée, l’expert ouvre une PR vers `test`. Citez sa question et répondez `同意` pour approuver ce commit. Un nouveau commit nécessite un nouvel accord.
+Même hors du pilote, le responsable peut décrire dans le fil du bug ce qui doit changer, sans commande particulière. En message privé, il suffit de préciser le bug concerné. Demander des nouvelles ne lance pas de correction. Les deux modes passent par la même revue QTB. En cas de problème, répondez `按评审修`, précisez vos propres corrections (`我的改法：…`) ou suspendez-les (`暂不改`). Une PR Gitee n’est créée que sur demande explicite avec la branche cible ; tout risque restant doit être accepté. Aucune fusion automatique vers test ou une autre branche.
+
+Un administrateur peut définir `GITEE_TOKEN` dans les paramètres de l’agent expert. Après la mise à jour du daemon partagé, les nouvelles exécutions utilisent ce jeton pour les PR autorisées. N’envoyez pas le jeton dans la conversation.
 
 Les notifications de l’expert s’ajoutent aux notifications existantes. En privé, indiquez à l’expert la branche voulue avec vos propres mots. Il vérifie vos bugs en attente et pose une question si la cible est ambiguë. Le raccourci `确认分支 <identifiant> [dépôt] <branche>` accepte aussi un identifiant sous forme de lien et un nom court de dépôt non ambigu. Le bug reprend après confirmation. Les confirmations de branche courtes sont envoyées en texte simple. Les réponses en Markdown conservent leur mise en forme, notamment les liens, les listes et le code en ligne.
 

@@ -110,36 +110,6 @@ func (q *Queries) CancelManualBugRuns(ctx context.Context, arg CancelManualBugRu
 	return items, nil
 }
 
-const findQuotedManualReview = `-- name: FindQuotedManualReview :one
-SELECT (m.value->>'code')::text AS code FROM local_syndra_manual_repair r, jsonb_each(r.review_messages) m
-WHERE r.workspace_id=$1 AND r.issue_id=$2 AND r.member_id=$3 AND r.agent_id=$4
-  AND m.value->>'installation'=$5::text AND m.value->>'message'=$6::text
-  AND r.reviews->m.key->>'code'=m.value->>'code'
-`
-
-type FindQuotedManualReviewParams struct {
-	WorkspaceID  pgtype.UUID `json:"workspace_id"`
-	IssueID      pgtype.UUID `json:"issue_id"`
-	MemberID     pgtype.UUID `json:"member_id"`
-	AgentID      pgtype.UUID `json:"agent_id"`
-	Installation string      `json:"installation"`
-	Message      string      `json:"message"`
-}
-
-func (q *Queries) FindQuotedManualReview(ctx context.Context, arg FindQuotedManualReviewParams) (string, error) {
-	row := q.db.QueryRow(ctx, findQuotedManualReview,
-		arg.WorkspaceID,
-		arg.IssueID,
-		arg.MemberID,
-		arg.AgentID,
-		arg.Installation,
-		arg.Message,
-	)
-	var code string
-	err := row.Scan(&code)
-	return code, err
-}
-
 const forgetManualBugRepair = `-- name: ForgetManualBugRepair :exec
 DELETE FROM local_syndra_manual_repair WHERE workspace_id=$1 AND issue_id=$2
 `
@@ -178,6 +148,58 @@ func (q *Queries) GetManualBugRepair(ctx context.Context, arg GetManualBugRepair
 	return i, err
 }
 
+const listFeishuRepairCandidates = `-- name: ListFeishuRepairCandidates :many
+SELECT i.number, i.title FROM issue i
+WHERE i.workspace_id = $1
+  AND i.status NOT IN ('done','cancelled') AND i.origin_type='external_issue'
+  AND i.metadata->>'external_source'='syndra'
+  AND NOT (COALESCE(i.project_id,'00000000-0000-0000-0000-000000000000'::uuid)
+      = ANY($2::uuid[]))
+  AND ((i.assignee_type='member' AND i.assignee_id=$3::uuid)
+    OR (i.assignee_type='agent' AND i.assignee_id=$4::uuid
+      AND (i.metadata->>'bug_verified_member_id'=$3::uuid::text
+        OR EXISTS (SELECT 1 FROM local_syndra_manual_repair r WHERE r.workspace_id=i.workspace_id
+          AND r.issue_id=i.id AND r.member_id=$3 AND r.agent_id=$4))))
+ORDER BY i.updated_at DESC,i.id LIMIT 51
+`
+
+type ListFeishuRepairCandidatesParams struct {
+	WorkspaceID      pgtype.UUID   `json:"workspace_id"`
+	HiddenProjectIds []pgtype.UUID `json:"hidden_project_ids"`
+	MemberID         pgtype.UUID   `json:"member_id"`
+	AgentID          pgtype.UUID   `json:"agent_id"`
+}
+
+type ListFeishuRepairCandidatesRow struct {
+	Number int32  `json:"number"`
+	Title  string `json:"title"`
+}
+
+func (q *Queries) ListFeishuRepairCandidates(ctx context.Context, arg ListFeishuRepairCandidatesParams) ([]ListFeishuRepairCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listFeishuRepairCandidates,
+		arg.WorkspaceID,
+		arg.HiddenProjectIds,
+		arg.MemberID,
+		arg.AgentID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListFeishuRepairCandidatesRow{}
+	for rows.Next() {
+		var i ListFeishuRepairCandidatesRow
+		if err := rows.Scan(&i.Number, &i.Title); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockQueuedManualRepair = `-- name: LockQueuedManualRepair :one
 SELECT id FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND originator_user_id=$3
     AND comment_thread_id IS NULL AND status IN ('queued','dispatched')
@@ -195,54 +217,6 @@ func (q *Queries) LockQueuedManualRepair(ctx context.Context, arg LockQueuedManu
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
-}
-
-const recordManualReviewMessage = `-- name: RecordManualReviewMessage :exec
-UPDATE local_syndra_manual_repair
-SET review_messages = jsonb_set(review_messages, ARRAY[$5::text],
-    jsonb_build_object('installation',$6::text,'message',$7::text,'code',$8::text))
-WHERE workspace_id=$1 AND issue_id=$2 AND member_id=$3 AND agent_id=$4
-  AND reviews->$5::text->>'code'=$8::text
-`
-
-type RecordManualReviewMessageParams struct {
-	WorkspaceID  pgtype.UUID `json:"workspace_id"`
-	IssueID      pgtype.UUID `json:"issue_id"`
-	MemberID     pgtype.UUID `json:"member_id"`
-	AgentID      pgtype.UUID `json:"agent_id"`
-	Repo         string      `json:"repo"`
-	Installation string      `json:"installation"`
-	Message      string      `json:"message"`
-	Code         string      `json:"code"`
-}
-
-func (q *Queries) RecordManualReviewMessage(ctx context.Context, arg RecordManualReviewMessageParams) error {
-	_, err := q.db.Exec(ctx, recordManualReviewMessage,
-		arg.WorkspaceID,
-		arg.IssueID,
-		arg.MemberID,
-		arg.AgentID,
-		arg.Repo,
-		arg.Installation,
-		arg.Message,
-		arg.Code,
-	)
-	return err
-}
-
-const saveManualBugReviews = `-- name: SaveManualBugReviews :exec
-UPDATE local_syndra_manual_repair SET reviews=$3 WHERE workspace_id=$1 AND issue_id=$2
-`
-
-type SaveManualBugReviewsParams struct {
-	WorkspaceID pgtype.UUID `json:"workspace_id"`
-	IssueID     pgtype.UUID `json:"issue_id"`
-	Reviews     []byte      `json:"reviews"`
-}
-
-func (q *Queries) SaveManualBugReviews(ctx context.Context, arg SaveManualBugReviewsParams) error {
-	_, err := q.db.Exec(ctx, saveManualBugReviews, arg.WorkspaceID, arg.IssueID, arg.Reviews)
-	return err
 }
 
 const startManualBugRepair = `-- name: StartManualBugRepair :exec

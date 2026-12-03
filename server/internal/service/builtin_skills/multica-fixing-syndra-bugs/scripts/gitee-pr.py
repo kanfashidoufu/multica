@@ -48,54 +48,49 @@ def git(directory, *args):
 
 
 def run(args):
-    if len(args) not in (6, 7, 8):
-        raise Refused("ensure|ensure-test ISSUE DIR BASE HEAD SHA TITLE BODY_FILE | check-test ISSUE DIR test HEAD SHA PR_URL | proof ISSUE DIR BASE PR_URL SHA")
-    op, issue, directory, base, selector, sha, *details = args
+    if len(args) != 8 or args[0] != "ensure":
+        raise Refused("Use ensure ISSUE DIR TARGET TASK_BRANCH SHA TITLE BODY_FILE; promotion is disabled")
+    op, issue, directory, base, head, sha, title, body_file = args
     if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", issue) or not re.fullmatch("[0-9a-f]{40}", sha):
-        raise Refused("Expected the issue key and full tested commit SHA")
-    origin = git(directory, "remote", "get-url", "origin")
+        raise Refused("Expected the issue key and reviewed commit SHA")
+    origin = git(directory, "remote", "get-url", "--all", "origin")
     match = re.fullmatch(r"(?:git@gitee\.com:|ssh://git@gitee\.com/)([\w.-]+/[\w.-]+)", origin, re.ASCII)
-    if not match:
-        raise Refused("Expected a registered gitee.com SSH origin")
+    if not match or git(directory, "remote", "get-url", "--push", "--all", "origin") != origin:
+        raise Refused("Expected one registered Gitee SSH origin for both fetch and push")
     repo = match[1].removesuffix(".git")
-    git(directory, "check-ref-format", "refs/heads/" + base)
-    payload = dict(issue=issue, operation=op, repo=repo, base=base, sha=sha)
-    if op in ("ensure", "ensure-test") and len(details) == 2:
-        if op == "ensure-test" and base != "test":
-            raise Refused("Expected test as the promotion target")
-        git(directory, "check-ref-format", "refs/heads/" + selector)
-        if selector == base or git(directory, "rev-parse", "HEAD") != sha:
-            raise Refused("Expected a separate validated fix branch at the tested SHA")
-        git(directory, "fetch", "--no-tags", "origin", "refs/heads/"+base)
-        if git(directory, "merge-base", sha, "FETCH_HEAD") == sha:
-            raise Refused("Remote version already contains the tested head; don't open an empty PR. Verify CI independently.")
-        result = broker(dict(payload, head=selector, title=details[0], body=Path(details[1]).read_text(encoding="utf8")))
-        if result["state"] != "open" or result["head_sha"] != sha or not re.fullmatch(re.escape(f"https://gitee.com/{repo}/pulls/")+r"[1-9][0-9]*", result["url"]):
-            raise Refused("Unexpected PR creation receipt")
-        print(result["url"])
-    elif op == "check-test" and len(details) == 1 and base == "test":
-        match = re.fullmatch(re.escape(f"https://gitee.com/{repo}/pulls/")+r"([1-9][0-9]*)", details[0])
-        if not match:
-            raise Refused("PR URL does not belong to the checkout")
-        result = broker(dict(payload, number=int(match[1]), head=selector))
-        if result["url"] != details[0] or result["state"] != "open" or result["head_sha"] != sha:
-            raise Refused("Open PR or tested head changed")
-        print(result["url"])
-    elif op == "proof" and not details:
-        match = re.fullmatch(re.escape(f"https://gitee.com/{repo}/pulls/")+r"([1-9][0-9]*)", selector)
-        if not match:
-            raise Refused("PR URL does not belong to the checkout")
-        result = broker(dict(payload, number=int(match[1])))
-        if result["url"] != selector or result["state"] != "merged" or result["head_sha"] != sha:
-            raise Refused("No proof of merge for this head")
-        git(directory, "fetch", "--no-tags", "origin", "refs/heads/"+base)
-        tip = git(directory, "rev-parse", "FETCH_HEAD^{commit}")
-        proof = result.get("merge_sha") or sha
-        if not re.fullmatch("[0-9a-f]{40}", proof) or git(directory, "merge-base", proof, tip) != proof:
-            raise Refused("Merge commit or tested head not verified on the remote version (including unproven squash)")
-        print(f"delivery=merged\nversion_branch={base}\nversion_tip={tip}\nvalidated_head={sha}\ncontained_commit={proof}\npr_url={selector}")
-    else:
-        raise Refused("Invalid Gitee PR operation")
+    for ref in (head,base):
+        git(directory, "check-ref-format", "refs/heads/"+ref)
+    if (head == base or not re.search(r"(^|[^A-Za-z0-9])"+re.escape(issue)+r"([^A-Za-z0-9]|$)",head,re.I)
+            or git(directory,"symbolic-ref","--short","HEAD") != head
+            or git(directory,"rev-parse","HEAD") != sha or git(directory,"status","--porcelain")):
+        raise Refused("Use the clean, reviewed task branch")
+    result=json.loads(subprocess.check_output(["multica","issue","syndra-branch",issue,"--repo",origin],text=True,timeout=30))
+    review=result.get("code_review") or {}
+    if not (review.get("action")=="request_pr" and review.get("target")==base and review.get("head")==head
+            and review.get("sha")==sha and result.get("branch")!=head and review.get("branch")==result.get("branch")
+            and review.get("branch_decision")==result.get("decision_comment_id")):
+        raise Refused("No current owner request for this target and reviewed commit")
+    git(directory,"fetch","--no-tags","origin","refs/heads/"+base)
+    ancestor=git(directory,"merge-base",sha,"FETCH_HEAD")
+    if ancestor==sha:
+        raise Refused("Target already contains this head; do not open an empty PR")
+    if ancestor!=review.get("base_sha"):
+        raise Refused("Target would include a different diff; prepare and review a target-specific candidate first")
+    body=Path(body_file).read_text(encoding="utf8")
+    payload=dict(issue=issue,repo=repo,base=base,head=head,sha=sha,title=title,body=body,review_code=review["code"])
+    permission=broker(dict(payload,operation="authorize"))
+    if not (permission.get("authorized") is True and all(permission.get(k)==payload[k] for k in ("issue","base","head","sha","review_code"))):
+        raise Refused("No live issue authorization; no branch was pushed")
+    remote_head = git(directory,"ls-remote","--heads","origin","refs/heads/"+head)
+    if remote_head and remote_head != sha+"\trefs/heads/"+head:
+        raise Refused("This remote task branch already contains another commit; keep existing PRs intact and review a fresh task branch")
+    if not remote_head:
+        # Create-only CAS: an existing ref is never updated, including after a race.
+        git(directory,"push","--no-follow-tags","--recurse-submodules=no","--force-with-lease=refs/heads/"+head+":","origin",sha+":refs/heads/"+head)
+    result=broker(dict(payload,operation=op))
+    if result["state"]!="open" or result["head_sha"]!=sha or not re.fullmatch(re.escape(f"https://gitee.com/{repo}/pulls/")+r"[1-9][0-9]*",result["url"]):
+        raise Refused("Unexpected Gitee PR receipt")
+    print(result["url"])
 
 
 if __name__ == "__main__":

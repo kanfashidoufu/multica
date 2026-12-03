@@ -103,16 +103,16 @@ func (h *Handler) SyndraFeishuIssueReply(ctx context.Context, inst engine.Resolv
 	if root == "" {
 		return "", "", nil
 	}
-	var project pgtype.UUID
-	var prefix string
+	var project, issueID pgtype.UUID
+	var prefix, kind string
 	var number int32
 	lookup := func(id string) error {
-		return h.DB.QueryRow(ctx, `SELECT i.project_id,w.issue_prefix,i.number FROM local_syndra_feishu_issue_topic t
+		return h.DB.QueryRow(ctx, `SELECT i.project_id,w.issue_prefix,i.number,i.id,t.recipient_type FROM local_syndra_feishu_issue_topic t
 		JOIN issue i ON i.id=t.issue_id JOIN workspace w ON w.id=i.workspace_id
 		JOIN channel_installation c ON c.id=t.installation_id AND c.workspace_id=w.id
 		WHERE t.installation_id=$1 AND t.member_id=$2 AND t.root_message_id=$3 AND w.id=$4 AND w.slug=$5 AND c.agent_id=$6
-		AND (t.recipient_type<>'open_id' OR t.recipient_id=$7)`,
-			inst.ID, sender.UserID, id, inst.WorkspaceID, externalissue.ExpertWorkspace, inst.AgentID, msg.Source.SenderID).Scan(&project, &prefix, &number)
+		AND (t.recipient_type<>'open_id' OR t.recipient_id=$7) ORDER BY (t.recipient_type='open_id') DESC LIMIT 1`,
+			inst.ID, sender.UserID, id, inst.WorkspaceID, externalissue.ExpertWorkspace, inst.AgentID, msg.Source.SenderID).Scan(&project, &prefix, &number, &issueID, &kind)
 	}
 	err := lookup(root)
 	// Some flat DM quotes provide only the immediate parent. Follow exactly
@@ -167,6 +167,18 @@ func (h *Handler) SyndraFeishuIssueReply(ctx context.Context, inst engine.Resolv
 	}
 	if !vis.CanSeeProject(project) {
 		return "", "", errors.New("task topic no longer accessible")
+	}
+	if kind != "open_id" {
+		// An initial card can be addressed by tenant user_id / union_id. Keep
+		// this verified topic for future notifications after silent binding.
+		_, err = h.DB.Exec(ctx, `INSERT INTO local_syndra_feishu_issue_topic(installation_id,member_id,issue_id,recipient_type,recipient_id,root_message_id)
+			SELECT b.installation_id,b.multica_user_id,$4,'open_id',b.channel_user_id,$5 FROM channel_user_binding b
+			WHERE b.installation_id=$1 AND b.workspace_id=$2 AND b.multica_user_id=$3 AND b.channel_type='feishu'
+			AND b.channel_user_id=$6 AND b.config->>'source'='syndra_verified_sender'
+			ON CONFLICT (installation_id,member_id,issue_id,recipient_type,recipient_id) DO NOTHING`, inst.ID, inst.WorkspaceID, sender.UserID, issueID, root, msg.Source.SenderID)
+		if err != nil {
+			return "", "", err
+		}
 	}
 	return root, service.IssueIdentifier(prefix, number), nil
 }

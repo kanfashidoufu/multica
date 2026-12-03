@@ -48,6 +48,31 @@ func TestSyndraFeishuBranchSkillHelper(t *testing.T) {
 	}
 }
 
+func TestSyndraRepairHelper(t *testing.T) {
+	script := syndraSkillScript(t, "feishu-branch.sh")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/issues/syndra-feishu-repair" || r.Header.Get("Authorization") != "Bearer mat_test_fixture" {
+			t.Error("unexpected repair endpoint or actor")
+		}
+		if r.Method == "POST" {
+			var body map[string]string
+			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 2 || body["snapshot"] != "snap" || body["issue"] != "" && body["issue"] != "QTB-2206" {
+				t.Error("unexpected repair arguments", body)
+			}
+		}
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	t.Setenv(agent.TaskEnvFileEnv, "")
+	t.Setenv("MULTICA_TOKEN", "mat_test_fixture")
+	t.Setenv("MULTICA_SERVER_URL", srv.URL)
+	for _, args := range [][]string{{"repair-context"}, {"repair", "snap"}, {"repair", "snap", "QTB-2206"}} {
+		if out, err := exec.Command("bash", append([]string{script}, args...)...).CombinedOutput(); err != nil || string(out) != `{"ok":true}` {
+			t.Fatal(args, err, string(out))
+		}
+	}
+}
+
 func TestSyndraFeishuBranchHelperUsesOnlyActiveTurn(t *testing.T) {
 	script := syndraSkillScript(t, "feishu-branch.sh")
 	headers := make(chan string, 8)
@@ -370,56 +395,6 @@ func TestSyndraSkillResourcesAreReachable(t *testing.T) {
 	}
 }
 
-func TestManualTestPromotionRequiresCurrentApproval(t *testing.T) {
-	dir := t.TempDir()
-	repo, remote, sha := syndraTestRepo(t)
-	syndraGit(t, "-C", repo, "remote", "set-url", "origin", "git@github.com:example/repo.git")
-	syndraGit(t, "-C", remote, "update-ref", "refs/heads/version_wn", sha)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	log := filepath.Join(dir, "merged")
-	t.Setenv("PROMOTION_LOG", log)
-	t.Setenv("TEST_VERSION_SHA", sha)
-	for name, body := range map[string]string{
-		"gh": `#!/bin/sh
-case "$2" in
-  view) printf '{"state":"OPEN","baseRefName":"test","headRefName":"version_wn","headRefOid":"%s","isCrossRepository":false}' "$TEST_VERSION_SHA";;
-  merge) echo "$*" >> "$PROMOTION_LOG";;
-  *) exit 2;;
-esac`,
-		"multica": `#!/bin/sh
-printf '{"manual_repair":true,"branch":"version_wn","test_review":{"approved":%s,"sha":"%s","url":"https://github.com/example/repo/pull/7"}}' "$TEST_APPROVED" "$TEST_VERSION_SHA"`,
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	script := syndraSkillScript(t, "manual-test.sh")
-	run := func() error {
-		cmd := exec.Command("bash", script, "QTB-42", repo, "version_wn", "https://github.com/example/repo/pull/7", sha, "github-merge")
-		return cmd.Run()
-	}
-	t.Setenv("TEST_APPROVED", "false")
-	if run() == nil {
-		t.Fatal("merged without approval")
-	}
-	if _, err := os.Stat(log); !os.IsNotExist(err) {
-		t.Fatal("issued provider merge without approval")
-	}
-	t.Setenv("TEST_APPROVED", "true")
-	if err := run(); err != nil {
-		t.Fatal(err)
-	}
-	want := "pr merge https://github.com/example/repo/pull/7 --match-head-commit " + sha + " --merge\n"
-	if data, err := os.ReadFile(log); err != nil || string(data) != want {
-		t.Fatalf("missing pinned merge: %s %v", data, err)
-	}
-	syndraGit(t, "-C", repo, "commit", "--allow-empty", "-m", "next fix")
-	syndraGit(t, "-C", repo, "push", "origin", "HEAD:refs/heads/version_wn")
-	if run() == nil {
-		t.Fatal("approved old head after version advanced")
-	}
-}
-
 func TestSyndraGiteeHelperUsesOnlyActiveLocalDaemon(t *testing.T) {
 	script := syndraSkillScript(t, "gitee-pr.py")
 	python, err := exec.LookPath("python3")
@@ -428,7 +403,23 @@ func TestSyndraGiteeHelperUsesOnlyActiveLocalDaemon(t *testing.T) {
 	}
 	dir := t.TempDir()
 	sha := strings.Repeat("a", 40)
-	fakeGit := "#!/bin/sh\ncase \"$3\" in remote) echo git@gitee.com:example/work.git;; rev-parse) echo " + sha + ";; merge-base) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;; check-ref-format|fetch) exit 0;; *) exit 1;; esac\n"
+	fakeGit := `#!/bin/sh
+case "$3" in
+remote) echo git@gitee.com:example/work.git;;
+ls-remote|status|check-ref-format|fetch) exit 0;;
+symbolic-ref) echo bug/QTB-1980-fix;;
+rev-parse) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;;
+merge-base) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;;
+push) echo push >> "$FIXTURE_PUSH";;
+*) exit 1;; esac
+`
+	t.Setenv("FIXTURE_PUSH", filepath.Join(dir, "pushes"))
+	t.Setenv("FIXTURE_ACTION", "request_pr")
+	if err := os.WriteFile(filepath.Join(dir, "multica"), []byte(`#!/bin/sh
+printf '{"branch":"v3_整合","decision_comment_id":"branch-id","code_review":{"code":"0123456789ab","action":"%s","target":"v3_整合","branch":"v3_整合","branch_decision":"branch-id","head":"bug/QTB-1980-fix","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' "$FIXTURE_ACTION"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(fakeGit), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -442,6 +433,13 @@ func TestSyndraGiteeHelperUsesOnlyActiveLocalDaemon(t *testing.T) {
 		var p map[string]any
 		if r.URL.Path != "/repo/syndra-gitee-pr" || r.Header.Get("Authorization") != "Bearer mat_this_turn" || json.NewDecoder(r.Body).Decode(&p) != nil || p["repo"] != "example/work" || p["base"] != "v3_整合" || p["head"] != "bug/QTB-1980-fix" || p["sha"] != sha || p["body"] != "verified" {
 			t.Error("wrong repair request")
+		}
+		if p["operation"] == "authorize" {
+			json.NewEncoder(w).Encode(map[string]any{"authorized": true, "issue": "QTB-1980", "review_code": p["review_code"], "base": p["base"], "head": p["head"], "sha": p["sha"]})
+			return
+		}
+		if p["operation"] != "ensure" {
+			t.Error("unexpected provider operation")
 		}
 		json.NewEncoder(w).Encode(map[string]string{"url": "https://gitee.com/example/work/pulls/7", "state": "open", "head_sha": sha})
 	}))
@@ -457,92 +455,24 @@ func TestSyndraGiteeHelperUsesOnlyActiveLocalDaemon(t *testing.T) {
 	run := func() ([]byte, error) {
 		return exec.Command(python, script, "ensure", "QTB-1980", dir, "v3_整合", "bug/QTB-1980-fix", sha, "fix", body).CombinedOutput()
 	}
+	t.Setenv("FIXTURE_ACTION", "revise")
+	if _, err := run(); err == nil || calls != 0 {
+		t.Fatal("pushed without a target decision")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pushes")); !os.IsNotExist(err) {
+		t.Fatal("unauthorized git push")
+	}
+	t.Setenv("FIXTURE_ACTION", "request_pr")
 	if b, err := run(); err != nil || strings.TrimSpace(string(b)) != "https://gitee.com/example/work/pulls/7" {
 		t.Fatalf("%v %s", err, b)
 	}
 	if err := agent.ClearTaskEnvFile(overlay); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := run(); err == nil || calls != 1 {
+	if _, err := run(); err == nil || calls != 2 {
 		t.Fatal("inactive turn used host authorization")
 	}
-}
-
-func TestSyndraManualGiteePromotionPreservesRemoteUntilConsent(t *testing.T) {
-	repo, remote, base := syndraTestRepo(t)
-	syndraGit(t, "-C", repo, "remote", "set-url", "origin", "git@gitee.com:example/repo.git")
-	syndraGit(t, "-C", remote, "update-ref", "refs/heads/test", base)
-	syndraGit(t, "-C", repo, "commit", "--allow-empty", "-m", "validated fix")
-	sha := syndraGit(t, "-C", repo, "rev-parse", "HEAD")
-	syndraGit(t, "-C", repo, "push", "origin", "HEAD:refs/heads/version_wn")
-	const pr = "https://gitee.com/example/repo/pulls/7"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var p struct {
-			Operation, Repo, Base, Head, SHA string
-			Number                           int
-		}
-		if err := json.NewDecoder(r.Body).Decode(&p); err != nil || p.Operation != "check-test" || p.Repo != "example/repo" || p.Base != "test" || p.Head != "version_wn" || p.SHA != sha || p.Number != 7 {
-			t.Errorf("unexpected PR check: %+v", p)
-		}
-		json.NewEncoder(w).Encode(map[string]string{"state": "open", "head_sha": sha, "url": pr})
-	}))
-	defer srv.Close()
-	t.Setenv("MULTICA_DAEMON_PORT", strings.TrimPrefix(srv.URL, "http://127.0.0.1:"))
-	t.Setenv("MULTICA_TASK_ENV_FILE", "")
-	t.Setenv("MULTICA_TOKEN", "mat_fixture")
-	script := syndraSkillScript(t, "manual-test.sh")
-	dir := filepath.Dir(script)
-	b, err := os.ReadFile(syndraSkillScript(t, "gitee-pr.py"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(filepath.Join(dir, "gitee-pr.py"), b, 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("REVIEW_SHA", sha)
-	if err = os.WriteFile(filepath.Join(dir, "multica"), []byte(`#!/bin/sh
-printf '{"manual_repair":true,"branch":"version_wn","test_review":{"approved":%s,"sha":"%s","url":"https://gitee.com/example/repo/pulls/7"}}' "$CONSENT" "$REVIEW_SHA"
-`), 0700); err != nil {
-		t.Fatal(err)
-	}
-	run := func() *exec.Cmd {
-		return exec.Command("bash", script, "QTB-42", repo, "version_wn", pr, sha, "gitee-allowed-push")
-	}
-	t.Setenv("CONSENT", "false")
-	if run().Run() == nil || syndraGit(t, "-C", remote, "rev-parse", "refs/heads/test") != base {
-		t.Fatal("advanced test without approval")
-	}
-	t.Setenv("CONSENT", "true")
-	if out, err := run().CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s", err, out)
-	}
-	if syndraGit(t, "-C", remote, "rev-parse", "refs/heads/test") != sha {
-		t.Fatal("test missing the approved version")
-	}
-}
-
-func TestSyndraSkillRequiresVersionThenTestPromotionAndFailureHandoff(t *testing.T) {
-	skill, ok := findSkill(t, "multica-fixing-syndra-bugs")
-	if !ok {
-		t.Fatal("Syndra skill missing")
-	}
-	refs := map[string]string{}
-	for _, f := range skill.Files {
-		refs[f.Path] = f.Content
-	}
-	delivery := refs["references/version-delivery.md"]
-	for _, want := range []string{
-		"validated task/PR -> confirmed version branch -> test",
-		"git push origin HEAD:refs/heads/test",
-		"current human assignee",
-		"## Validation failure path",
-		"Push the version branch. Do not merge it into `test`",
-		"blocked --no-start",
-		"not a successful delivery",
-	} {
-		if !strings.Contains(delivery, want) {
-			t.Errorf("version-delivery reference missing %q", want)
-		}
+	if data, _ := os.ReadFile(filepath.Join(dir, "pushes")); string(data) != "push\n" {
+		t.Fatal("inactive turn pushed a ref")
 	}
 }

@@ -124,12 +124,13 @@ type repoCheckoutRequest struct {
 }
 
 type activeRepoCheckoutTask struct {
-	WorkspaceID string
-	TaskID      string
-	IssueID     string
-	AgentID     string
-	AgentName   string
-	WorkDir     string
+	WorkspaceID  string
+	TaskID       string
+	IssueID      string
+	AgentID      string
+	AgentName    string
+	WorkDir      string
+	giteePRToken string // Claim-time agent setting, private to this active issue run.
 }
 
 // registerActiveRepoCheckoutTask binds checkout identity to the active task.
@@ -451,7 +452,7 @@ func (d *Daemon) serveHealth(ctx context.Context, ln net.Listener, startedAt tim
 	mux.HandleFunc("/health", d.healthHandler(startedAt))
 	mux.HandleFunc("/shutdown", d.shutdownHandler())
 	mux.HandleFunc("/repo/checkout", d.repoCheckoutHandler())
-	mux.HandleFunc("/repo/syndra-gitee-pr", d.giteeRepairPRHandler())
+	mux.HandleFunc("/repo/syndra-gitee-pr", d.giteeRepairPRHandler(http.Client{}))
 	mux.HandleFunc("/environments/start", d.environmentStartHandler())
 	mux.HandleFunc("/environments/stop", d.environmentStopHandler())
 	mux.HandleFunc("/environments/list", d.environmentListHandler())

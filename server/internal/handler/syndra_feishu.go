@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -23,37 +21,6 @@ import (
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
-var manualBugRequest = regexp.MustCompile(`^(?:请|麻烦)?(?:帮我|你来)?(?:接手修复|确认修复|开始修复|修复一下|修复|修一下|修)(?:\s*这(?:个|张|一)?\s*(?:问题|(?i:bug)|单))?(?:\s*([A-Z][A-Z0-9]*-[1-9][0-9]*))?[。！!]?$`)
-var manualTestConsent = regexp.MustCompile(`^(?:同意|确认)合入\s*test\s+(?:([A-Z][A-Z0-9]*-[1-9][0-9]*)\s+)?([0-9a-f]{12})[。！!]?$`)
-
-// A normal topic reply may point to the root, not the preceding question.
-// Do not search past an intervening message or reinterpret an explicit quote.
-func (h *Handler) previousExpertTopicMessage(ctx context.Context, inst engine.ResolvedInstallation, msg channel.InboundMessage) string {
-	bot, ok := inst.Platform.(lark.Installation)
-	if !ok || bot.ID != inst.ID || h.LarkAPIClient == nil || h.LarkInstallations == nil || msg.Source.ThreadID == "" || msg.Source.SenderID == "" || msg.IssueTopicRoot == "" {
-		return ""
-	}
-	creds, err := bot.Credentials(h.LarkInstallations)
-	if err != nil {
-		return ""
-	}
-	rows, err := h.LarkAPIClient.ListChatMessages(ctx, creds, lark.ListMessagesParams{ChatID: lark.ChatID(msg.Source.ChatID), ThreadID: msg.Source.ThreadID, PageSize: 8})
-	if err != nil {
-		return ""
-	}
-	at := slices.IndexFunc(rows, func(m lark.LarkMessage) bool {
-		return m.MessageID == msg.MessageID && m.SenderType == "user" && m.SenderID == msg.Source.SenderID && !m.Deleted && m.UpperMessageID == ""
-	})
-	if at < 0 || at+1 >= len(rows) {
-		return ""
-	}
-	m := rows[at+1]
-	if m.Deleted || m.UpperMessageID != "" || m.SenderType != "app" || m.SenderID == "" || (m.SenderID != bot.AppID && m.SenderID != bot.BotOpenID) {
-		return ""
-	}
-	return m.MessageID
-}
-
 // No LLM/tool call can supply the human actor: this entry point is wired only
 // after the inbound installation, sender binding, membership and invocation checks.
 func (h *Handler) SyndraFeishuCommand(ctx context.Context, inst engine.ResolvedInstallation, identity engine.ResolvedIdentity, msg channel.InboundMessage) (string, error) {
@@ -67,17 +34,24 @@ func (h *Handler) SyndraFeishuCommand(ctx context.Context, inst engine.ResolvedI
 	if json.Unmarshal(msg.Raw, &own) != nil || (own.MessageType != "text" && own.MessageType != "post") || own.CommandBody != msg.CommandText {
 		return "", nil
 	}
+	visible, ownText := lark.OwnSelectionText(own.MessageType, own.Content)
 	if own.MessageType == "post" {
-		visible, ok := lark.OwnSelectionText(own.MessageType, own.Content)
-		if !ok {
+		if !ownText {
 			return "", nil
 		}
 		p = strings.Fields(visible)
 	}
 	body := strings.Join(p, " ")
-	manual, consent := manualBugRequest.FindStringSubmatch(body), manualTestConsent.FindStringSubmatch(body)
-	quoted := msg.IssueTopicKey != "" && msg.ReplyTo != nil && (body == "同意" || body == "可以" || body == "确认合入" || body == "同意合入 test")
-	if !quoted && manual == nil && consent == nil && (len(p) == 0 || p[0] != "确认分支" && p[0] != "更换分支") {
+	reviewBody := body
+	explicitKey := ""
+	if len(p) > 1 && strings.HasPrefix(p[0], "QTB-") {
+		explicitKey = p[0]
+		reviewBody = strings.Join(p[1:], " ")
+	}
+	decision := parseReviewReply(reviewBody)
+	quoted := msg.IssueTopicKey != "" && msg.ReplyTo != nil && msg.ReplyTo.MessageID != "" && msg.ReplyTo.MessageID != msg.IssueTopicRoot
+	customQuote := quoted && (quotedRevision(reviewBody) || reviewBody == "同意" || reviewBody == "可以")
+	if !customQuote && decision == nil && (len(p) == 0 || p[0] != "确认分支" && p[0] != "更换分支") {
 		return "", nil
 	}
 	ws, err := h.Queries.GetWorkspace(ctx, inst.WorkspaceID)
@@ -92,17 +66,11 @@ func (h *Handler) SyndraFeishuCommand(ctx context.Context, inst engine.ResolvedI
 	if !ok || err != nil {
 		return "", err
 	}
-	if manual != nil || consent != nil || quoted {
-		visible, ownText := lark.OwnSelectionText(own.MessageType, own.Content)
+	if decision != nil || customQuote {
 		if !ownText || strings.Join(strings.Fields(visible), " ") != body || msg.MessageID == "" {
 			return "", nil
 		}
-		var key, code string
-		if manual != nil {
-			key = manual[1]
-		} else if consent != nil {
-			key, code = consent[1], consent[2]
-		}
+		key := explicitKey
 		if key == "" {
 			key = msg.IssueTopicKey
 		}
@@ -123,24 +91,35 @@ func (h *Handler) SyndraFeishuCommand(ctx context.Context, inst engine.ResolvedI
 		if e != nil {
 			return "", e
 		}
+		// Before the expert takes the issue, even language resembling a review
+		// decision can be the owner's first description of the desired fix.
+		if bug.AssigneeType.String != "agent" || bug.AssigneeID != inst.AgentID {
+			return "", nil
+		}
 		if quoted {
-			q := db.FindQuotedManualReviewParams{WorkspaceID: ws.ID, IssueID: bug.ID, MemberID: identity.UserID, AgentID: inst.AgentID, Installation: uuidToString(inst.ID), Message: msg.ReplyTo.MessageID}
-			code, e = h.Queries.FindQuotedManualReview(ctx, q)
-			if errors.Is(e, pgx.ErrNoRows) && (q.Message == "" || q.Message == msg.IssueTopicRoot) {
-				if prior := h.previousExpertTopicMessage(ctx, inst, msg); prior != "" {
-					q.Message = prior
-					code, e = h.Queries.FindQuotedManualReview(ctx, q)
+			code, err := h.Queries.QuotedBugCodeReview(ctx, db.QuotedBugCodeReviewParams{WorkspaceID: ws.ID, IssueID: bug.ID, MemberID: identity.UserID, AgentID: inst.AgentID, InstallationID: inst.ID, MessageID: pgtype.Text{String: msg.ReplyTo.MessageID, Valid: true}})
+			if errors.Is(err, pgx.ErrNoRows) {
+				if decision == nil {
+					return "", nil
 				}
+				return "请回复最新的评审通知，或直接在原话题里说明你的决定。", nil
 			}
-			if errors.Is(e, pgx.ErrNoRows) {
-				return "", nil
+			if err != nil {
+				return "", err
 			}
-			if e != nil {
-				return "", e
+			if decision == nil {
+				if !quotedRevision(reviewBody) {
+					return "你想按评审修改，还是只提 PR？如果要提 PR，请告诉我具体分支。", nil
+				}
+				decision = &externalissue.ReviewReply{Action: "revise", Text: strings.TrimSpace(visible)}
 			}
+			if decision.Code != "" && decision.Code != code {
+				return "消息和评审编号不一致，我没有操作。", nil
+			}
+			decision.Code = code
 		}
 		i := h.syndraBranchImporter(h.Queries)
-		updated, reply, e := i.DelegateManualRepair(ctx, bug, inst.AgentID, identity.UserID, code)
+		updated, reply, e := i.DelegateManualRepair(ctx, bug, inst.AgentID, identity.UserID, decision, nil)
 		if errors.Is(e, externalissue.ErrBranchInput) {
 			return "我没有操作这张 Bug。请核对当前负责人、任务状态，以及合入请求是否仍然有效。", nil
 		}

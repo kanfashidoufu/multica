@@ -139,6 +139,9 @@ cleared_user_bindings AS (
 cleared_binding_tokens AS (
     DELETE FROM channel_binding_token WHERE workspace_id = $1
 ),
+cleared_code_reviews AS (
+    DELETE FROM local_syndra_code_review WHERE workspace_id=$1
+),
 cleared_manual_repairs AS (
     DELETE FROM local_syndra_manual_repair WHERE workspace_id=$1
 ),

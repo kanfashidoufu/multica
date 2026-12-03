@@ -37,7 +37,7 @@ New connections are currently open only for mainland-China Feishu. Existing inte
 
 ## First use
 
-The first time a member messages the Bot, they receive an account binding link:
+For most bots, the first time a member messages the bot, they receive an account binding link:
 
 <Steps>
 <Step>
@@ -80,9 +80,13 @@ The first line becomes the title and the rest becomes the description. Sending `
 
 ### Syndra Bugs in `qtb-fe`
 
+The `qtb-fe` Bug expert silently links a private sender to an existing member when their verified Feishu identity matches uniquely; the first message continues. If identity is missing or conflicts, the expert sends the normal binding card and explains where to find it in the topic. A request that also mentions branches or testing delegates only the repair, not a PR.
+
 When an automatic repair actually starts, the expert posts a short update in the Bug’s Feishu topic. An assignment or a queued run alone does not trigger it.
 
-A Bug outside the automatic pilot does not start when you receive its notification. As the current Syndra assignee, reply `帮我修一下` in its topic, or DM `帮我修 QTB-123`. The expert delivers the fix to your confirmed version branch and opens a PR to `test`. Quote the review question and reply `同意` to approve that PR and commit. A new commit needs fresh approval.
+Even outside the automatic pilot, the current assignee can describe what needs fixing in the Bug topic. No command is required. In a separate DM, make clear which Bug you mean. Asking for a status update does not start a repair. Both modes keep the fix on a task branch and run QTB Code Review before any PR. Reply `按评审修`, `我的改法：…`, or `暂不改` to handle findings. Only an explicit target such as `提 PR 到 release` requests a Gitee PR. If findings remain, explicitly accept the risk first. The expert never merges the PR or pushes to `test`.
+
+Administrators can set `GITEE_TOKEN` in the Bug expert’s agent settings. After updating the shared runtime daemon, newly claimed repair runs use it for authorized PRs. Never send the token in chat.
 
 The expert bot sends progress and blocker notifications alongside the existing workspace notifications. In a private chat, tell the Bug repair expert which branch you want in your own words. It checks your pending Bugs and asks if the choice is ambiguous. The shortcut `确认分支 <issue-key> [repo] <branch>` also accepts a linked issue label and an unambiguous short repo name. Confirmation resumes the original Bug. Plain replies and short branch confirmations arrive as text messages. Replies with Markdown retain their formatting, including links, lists and inline code.
 

@@ -1345,6 +1345,7 @@ JOIN channel_installation ci ON ci.id = b.installation_id
 WHERE b.workspace_id = $1
   AND b.multica_user_id = $2
   AND b.channel_type = $3
+  AND (NOT (b.config ? 'syndra_app_id') OR ci.config->>'app_id'=b.config->>'syndra_app_id')
   AND ci.status = 'active'
 ORDER BY b.bound_at DESC
 LIMIT 1
@@ -1389,6 +1390,7 @@ WHERE b.workspace_id = $1
   AND b.channel_type = $3
   AND ci.channel_type = $3
   AND ci.agent_id = $4
+  AND (NOT (b.config ? 'syndra_app_id') OR ci.config->>'app_id'=b.config->>'syndra_app_id')
   AND ci.status = 'active'
 ORDER BY b.bound_at DESC
 LIMIT 1
@@ -2019,8 +2021,11 @@ func (q *Queries) GetChannelTaskDelivery(ctx context.Context, taskID pgtype.UUID
 }
 
 const getChannelUserBindingByUserID = `-- name: GetChannelUserBindingByUserID :one
-SELECT id, workspace_id, multica_user_id, installation_id, channel_type, channel_user_id, config, bound_at FROM channel_user_binding
-WHERE installation_id = $1 AND channel_user_id = $2
+SELECT b.id, b.workspace_id, b.multica_user_id, b.installation_id, b.channel_type, b.channel_user_id, b.config, b.bound_at FROM channel_user_binding b
+WHERE b.installation_id = $1 AND b.channel_user_id = $2
+AND (NOT (b.config ? 'syndra_app_id') OR EXISTS (
+    SELECT 1 FROM channel_installation ci WHERE ci.id=b.installation_id
+    AND ci.config->>'app_id'=b.config->>'syndra_app_id'))
 `
 
 type GetChannelUserBindingByUserIDParams struct {

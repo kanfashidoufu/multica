@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -13,9 +14,10 @@ import (
 	"github.com/multica-ai/multica/server/internal/notifications"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util/secretbox"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
-func TestSyndraManualFeishuRepairAndTestReview(t *testing.T) {
+func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	t.Setenv("MULTICA_EXTERNAL_BUG_AUTOMATION_ASSIGNEES", "nobody-in-this-test")
 	ws := dbfx.Workspace(t, "manual", externalissue.ExpertWorkspace, testutil.Cols{"issue_prefix": "QTB", "repos": `[{"url":"git@gitee.com:example/work.git"}]`})
 	f := testutil.New(testPool, ws, testUserID)
@@ -25,7 +27,7 @@ func TestSyndraManualFeishuRepairAndTestReview(t *testing.T) {
 	rt := f.Runtime(t, "manual runtime")
 	expert := f.Agent(t, externalissue.BugExpertName, rt, testutil.Cols{"visibility": "workspace", "permission_mode": "public_to"})
 	f.Insert(t, "agent_invocation_target", testutil.Cols{"agent_id": expert, "target_type": "workspace", "target_id": ws})
-	for _, table := range []string{"local_syndra_manual_repair", "issue", "comment", "inbox_item", "issue_wakeup", "activity_log", "channel_installation", "channel_user_binding"} {
+	for _, table := range []string{"local_syndra_manual_repair", "local_syndra_code_review", "issue", "comment", "inbox_item", "issue_wakeup", "activity_log", "channel_installation", "channel_user_binding"} {
 		f.Cleanup(t, "DELETE FROM "+table+" WHERE workspace_id=$1", ws)
 	}
 	f.Cleanup(t, "DELETE FROM agent_task_queue WHERE issue_id IN (SELECT id FROM issue WHERE workspace_id=$1)", ws)
@@ -76,10 +78,16 @@ func TestSyndraManualFeishuRepairAndTestReview(t *testing.T) {
 	if runs() != 0 {
 		t.Fatal("notification, question or other actor started repair")
 	}
-	if r := say(testUserID, "帮我修一下"); !strings.Contains(r, "已排队") {
-		t.Fatal(r)
+	// The chat tool starts the repair; subsequent review decisions still use the inbound route.
+	importer := h.syndraBranchImporter(h.Queries)
+	original, err := h.Queries.GetIssueInWorkspace(t.Context(), db.GetIssueInWorkspaceParams{WorkspaceID: parseUUID(ws), ID: parseUUID(bug)})
+	if err != nil {
+		t.Fatal(err)
 	}
-	say(testUserID, "接手修复 QTB-42")
+	turn := f.Task(t, expert, testutil.Cols{"runtime_id": rt, "status": "completed"})
+	if _, _, err := importer.DelegateManualRepair(t.Context(), original, parseUUID(expert), parseUUID(testUserID), nil, &externalissue.RepairChatRequest{Text: "帮我修一下", TaskID: parseUUID(turn), CheckTurn: func(*db.Queries) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
 	if runs() != 1 {
 		t.Fatal("duplicate manual dispatch")
 	}
@@ -107,72 +115,97 @@ func TestSyndraManualFeishuRepairAndTestReview(t *testing.T) {
 	if r := say(testUserID, "确认分支 QTB-42 work "+version); !strings.Contains(r, "已在") {
 		t.Fatal(r)
 	}
-	checkPR := func(head, base string, want int) {
+	currentCode := ""
+	prCall := func(operation, head, base, commit string, want int) {
 		t.Helper()
-		req := withURLParam(newRequestAs(testUserID, "POST", "/", map[string]any{"issue": "QTB-42", "repo": "example/work", "base": base, "head": head, "operation": "ensure-test", "sha": sha, "title": "QTB-42: test"}), "id", bug)
+		req := withURLParam(newRequestAs(testUserID, "POST", "/", map[string]any{"issue": "QTB-42", "repo": "example/work", "base": base, "head": head, "operation": operation, "sha": commit, "review_code": currentCode, "number": 17, "title": "QTB-42: fix"}), "id", bug)
 		testutil.WithHeaders(req, "X-Workspace-ID", ws, "X-Actor-Source", "task_token", "X-Agent-ID", expert, "X-Task-ID", task)
 		testutil.Call(t, testHandler.SyndraGiteePR, req).Want(want)
 	}
-	checkPR("someone-else", "test", 409)
-	checkPR(version, "prod", 400)
-	checkPR(version, "test", 200)
-	request(map[string]any{"repo": origin, "test_pr": "https://gitee.com/other/work/pulls/17", "test_head": sha}, 409)
-	review := func() map[string]any {
-		return request(map[string]any{"repo": origin, "test_pr": pr, "test_head": sha}, 200)["test_review"].(map[string]any)
+	const head = "bug/QTB-42-fix"
+	prCall("ensure", head, version, sha, 409)
+	prCall("ensure-test", version, "test", sha, 400)
+	request(map[string]any{"repo": origin, "test_pr": pr, "test_head": sha}, 409)
+	report := func(verdict string, n int) string {
+		return fmt.Sprintf("## 🔍 本地代码改动审查报告\nqtb-local-code-review v2.7.0\n### 整体评价\n### 变更概要\n### 问题清单\n### 验证结果\n### 覆盖范围\n**团队规范：** fixture\n**已审查：** 1/1\n### ✅ 亮点\n### 📊 结论\n%s\n**问题统计：** 🔴 Critical 0 / 🟠 High 0 / 🟡 Medium %d / 🟢 Low 0", verdict, n)
 	}
-	first := review()
-	if f.Count(t, "SELECT count(*) FROM issue WHERE id=$1 AND status='in_review'", bug) != 1 {
-		t.Fatal("ready PR not in review")
+	previousCode := ""
+	doReview := func(verdict string, n int) map[string]any {
+		t.Helper()
+		v := request(map[string]any{"repo": origin, "code_review": map[string]any{"head": head, "sha": sha, "base_sha": strings.Repeat("c", 40), "supersedes": previousCode, "skill_version": "2.7.0", "reviewable_files": 1, "summary": "核对兼容分支和回归验证。", "report": report(verdict, n)}}, 200)["code_review"].(map[string]any)
+		currentCode = v["code"].(string)
+		return v
 	}
-	if first["approved"] != false || first["code"] != review()["code"] {
-		t.Fatal(first)
+	old := doReview("💬 COMMENT", 1)
+	if old["code"] != doReview("💬 COMMENT", 1)["code"] || runs() != 1 || f.Count(t, "SELECT count(*) FROM inbox_item WHERE issue_id=$1 AND details->>'reason'='syndra_code_review'", bug) != 1 {
+		t.Fatal("duplicate or missing review notification")
 	}
-	if f.Count(t, "SELECT count(*) FROM inbox_item WHERE issue_id=$1 AND details->>'reason'='syndra_test_review'", bug) != 1 {
-		t.Fatal("duplicate or missing review question")
+	if f.Count(t, "SELECT count(*) FROM comment WHERE issue_id=$1 AND author_type='system' AND content LIKE '%qtb-local-code-review%'", bug) != 1 {
+		t.Fatal("missing full review on original issue")
 	}
-	sha = strings.Repeat("b", 40)
-	next := review()
-	say(testUserID, "同意合入 test "+first["code"].(string))
-	say(other, "同意合入 test "+next["code"].(string))
-	if next["code"] == first["code"] || review()["approved"] != false || runs() != 1 {
-		t.Fatal("stale or different member approved test")
-	}
+	request(map[string]any{"repo": origin, "code_review": map[string]any{"head": head, "sha": strings.Repeat("b", 40), "base_sha": strings.Repeat("c", 40), "report": report("✅ APPROVE", 0), "skill_version": "2.7.0", "reviewable_files": 1, "summary": "replacement", "supersedes": currentCode}}, 409)
 	msg := notifications.NotificationMessage{WorkspaceID: ws, RecipientUserID: testUserID, Type: "mentioned", IssueID: bug, IssueIdentifier: "QTB-42"}
-	f.QueryRow(t, "SELECT id::text,body,details FROM inbox_item WHERE issue_id=$1 AND details->>'code'=$2", bug, next["code"]).Scan(&msg.InboxItemID, &msg.Body, &msg.Details)
+	f.QueryRow(t, "SELECT id::text,body,details FROM inbox_item WHERE issue_id=$1 AND details->>'code'=$2", bug, old["code"]).Scan(&msg.InboxItemID, &msg.Body, &msg.Details)
+	if !strings.Contains(msg.Body, "按评审修") {
+		t.Fatal(msg.Body)
+	}
 	sender := SyndraExpertNotifications{Handler: h}
-	if err := sender.Send(t.Context(), msg); err != nil {
-		t.Fatal(err)
+	if e := sender.Send(t.Context(), msg); e != nil {
+		t.Fatal(e)
 	}
-	if len(api.cards)+len(api.sent) != 1 {
-		t.Fatal("missing expert question")
+	if len(api.cards) != 1 {
+		t.Fatal("no formatted review prompt")
 	}
-	say(testUserID, "可以", "om_unrelated")
-	if review()["approved"] != false {
-		t.Fatal("accepted a quote of a different message")
+	say(other, "按评审修")
+	say(testUserID, "暂不改")
+	say(testUserID, "接受风险")
+	prCall("ensure", head, "test", sha, 409)
+	say(testUserID, "暂不改")
+	say(testUserID, "提 PR 到 test")
+	say(testUserID, "同意合入 test abcdef123456")
+	if runs() != 1 {
+		t.Fatal("an implicit, stale or non-owner reply resumed work")
 	}
-	messageID := "om_fixture"
-	if len(api.cards) == 1 {
-		messageID = "om_card"
+	custom := "第二项别动，只修第一项，保留原校验"
+	say(testUserID, custom, "om_card")
+	state := request(map[string]any{"repo": origin}, 200)["code_review"].(map[string]any)
+	if state["action"] != "revise" || state["instruction"] != custom || runs() != 2 {
+		t.Fatal("lost owner's decision", state)
 	}
-	say(testUserID, "可以", "om_root", "om_unrelated")
-	if review()["approved"] != false {
-		t.Fatal("looked past intervening message")
+	prCall("ensure", head, "test", sha, 409)
+	sha = strings.Repeat("b", 40)
+	previousCode = currentCode
+	clean := doReview("✅ APPROVE", 0)
+	if clean["code"] == old["code"] || clean["action"] != nil {
+		t.Fatal("new snapshot inherited old decision")
 	}
-	say(testUserID, "同意", messageID)
-	if review()["approved"] != true || runs() != 2 {
-		t.Fatal("quoting the delivered question did not resume the task")
+	say(testUserID, "提 PR 到 test", "om_card")
+	say(testUserID, old["code"].(string)+" 提 PR 到 test")
+	prCall("ensure", head, "test", sha, 409)
+	say(testUserID, "提 PR 到 release/v3.1")
+	say(testUserID, "提 PR 到 release/v3.1")
+	prCall("ensure", head, "test", sha, 409)
+	prCall("ensure", head, "release/v3.1", strings.Repeat("a", 40), 409)
+	prCall("ensure", "bug/QTB-42-other", "release/v3.1", sha, 409)
+	prCall("ensure", head, "release/v3.1", sha, 200)
+	if runs() != 2 {
+		t.Fatal("duplicate continuation")
 	}
-	if reply := say(testUserID, "可以", "om_root", messageID); !strings.Contains(reply, "已经确认过") {
-		t.Fatalf("plain topic follow-up missed original question: %q", reply)
-	}
-	say(testUserID, "同意合入 test "+next["code"].(string))
-	if review()["approved"] != true || runs() != 2 {
-		t.Fatal("expected exactly one continuation for current approval")
-	}
-	sha = strings.Repeat("c", 40)
-	newProposal := review()
-	say(testUserID, "同意合入 test "+newProposal["code"].(string))
-	if review()["approved"] != true || runs() != 2 {
-		t.Fatal("a queued continuation lost the next approval")
+	// Repeat the same gate on an automatic issue without a manual grant.
+	t.Setenv("MULTICA_EXTERNAL_BUG_AUTOMATION_ASSIGNEES", handlerTestName)
+	f.Exec(t, "DELETE FROM local_syndra_manual_repair WHERE issue_id=$1", bug)
+	f.Exec(t, "DELETE FROM local_syndra_code_review WHERE issue_id=$1", bug)
+	previousCode = ""
+	f.Exec(t, `UPDATE issue SET metadata=metadata||'{"multica_bug_automation":true}' WHERE id=$1`, bug)
+	doReview("✅ APPROVE", 1)
+	say(testUserID, "提 PR 到 test")
+	prCall("ensure", head, "test", sha, 409)
+	say(testUserID, "接受风险，提 PR 到 test")
+	prCall("authorize", head, "test", sha, 200)
+	prCall("ensure", head, "test", sha, 200)
+	prCall("record-pr", head, "test", sha, 200)
+	prCall("ensure", head, "test", sha, 409)
+	if r := say(testUserID, "提 PR 到 test"); !strings.Contains(r, "https://gitee.com/example/work/pulls/17") {
+		t.Fatal(r)
 	}
 }

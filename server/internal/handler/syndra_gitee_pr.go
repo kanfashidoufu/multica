@@ -2,13 +2,12 @@ package handler
 
 import (
 	"encoding/json"
-	"errors"
+	"fmt"
 	"github.com/multica-ai/multica/server/pkg/giteepr"
 	"net/http"
 	"slices"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5"
 	"github.com/multica-ai/multica/server/internal/externalissue"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -56,30 +55,31 @@ func (h *Handler) SyndraGiteePR(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 403, "repository, enrollment or current assignee does not match")
 		return
 	}
-	base, _, err := h.syndraIssueBranchOverride(ctx, bug, scope)
-	if errors.Is(err, pgx.ErrNoRows) {
-		ticket, e := scope.ExistingTicket(ctx, h.Queries, ws.ID)
-		if e != nil || ticket.Status != "done" {
-			writeError(w, 409, "confirm the current version branch first")
-			return
-		}
-		base, _, err = externalissue.ConfirmedBranch(ctx, h.Queries, ticket, scope)
-	}
-	target := p.Base
-	testPR := p.Operation == "ensure-test" || p.Operation == "check-test"
-	if testPR || base == "test" {
-		_, active, e := externalissue.ManualRepair(ctx, h.Queries, bug)
-		if e != nil || (testPR && !active) || (active && base == "test") {
-			writeError(w, 403, "test promotion requires a manual repair and a distinct confirmed version branch")
-			return
-		}
-	}
-	if testPR {
-		target = p.Head
-	}
-	if err != nil || base != target {
-		writeError(w, 409, "base is not the current confirmed version branch")
+	branch, decision, err := externalissue.CurrentRepairBranch(ctx, h.Queries, bug, scope)
+	if err != nil || branch == "" || decision == "" {
+		writeError(w, 409, "missing current branch decision")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"authorized": true, "issue_key": key})
+	review, active, e := externalissue.ReadBugReview(ctx, h.Queries, bug, scope, branch, decision)
+	if e != nil {
+		branchError(w, e)
+		return
+	}
+	if (p.Operation != "ensure" && p.Operation != "authorize" && p.Operation != "record-pr") || !active || p.ReviewCode != review.Code || review.Action != "request_pr" || review.Target != p.Base || review.Head != p.Head || review.SHA != p.SHA || (review.Findings || review.Verdict != "APPROVE") && !review.Accepted {
+		writeError(w, 409, "requires the current reviewed commit and the owner's explicit PR target; this operation cannot merge")
+		return
+	}
+	if p.Operation == "record-pr" {
+		url := fmt.Sprintf("https://gitee.com/%s/pulls/%d", p.Repo, p.Number)
+		n, e := h.Queries.FinishBugReviewPR(ctx, db.FinishBugReviewPRParams{WorkspaceID: ws.ID, IssueID: bug.ID, Repo: scope.Repo, MemberID: task.OriginatorUserID, AgentID: agent.ID, Code: review.Code, Target: p.Base, PrUrl: url})
+		if e != nil {
+			branchError(w, e)
+			return
+		}
+		if n != 1 {
+			writeError(w, 409, "review changed before recording the PR")
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"authorized": true, "issue_key": key, "review_code": review.Code})
 }

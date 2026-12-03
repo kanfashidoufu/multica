@@ -612,6 +612,9 @@ deleted_dingtalk_group_presence AS (
 deleted_dingtalk_bot_identity AS (
     DELETE FROM dingtalk_bot_identity WHERE workspace_id = $1
 ),
+deleted_code_reviews AS (
+    DELETE FROM local_syndra_code_review WHERE workspace_id=$1
+),
 deleted_manual_repairs AS (
     DELETE FROM local_syndra_manual_repair WHERE workspace_id=$1
 ),

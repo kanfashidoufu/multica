@@ -277,25 +277,28 @@ func (h *Handler) priorBranchOffer(ctx context.Context, t branchChatTurn, creds 
 		}
 		params.ChatID, params.ThreadID = lark.ChatID(source.ChatID), source.ThreadID
 	}
+	return h.recentFeishuOffer(ctx, creds, params, t.inst, current.MessageID, ms, "")
+}
+
+func (h *Handler) recentFeishuOffer(ctx context.Context, creds lark.InstallationCredentials, params lark.ListMessagesParams, bot lark.Installation, messageID string, ms int64, quoted string) string {
 	items, err := h.LarkAPIClient.ListChatMessages(ctx, creds, params)
 	if err != nil {
 		return ""
 	}
-	idx := slices.IndexFunc(items, func(m lark.LarkMessage) bool { return m.MessageID == current.MessageID })
+	idx := slices.IndexFunc(items, func(m lark.LarkMessage) bool { return m.MessageID == messageID })
 	if idx < 0 || idx+1 >= len(items) {
 		return ""
 	}
 	prev := items[idx+1]
 	at, err := strconv.ParseInt(prev.CreateTime, 10, 64)
-	if err != nil || at > ms || ms-at > int64(30*time.Minute/time.Millisecond) || prev.Deleted || prev.UpperMessageID != "" || prev.SenderType != "app" || (prev.SenderID != t.inst.AppID && prev.SenderID != t.inst.BotOpenID) {
+	if err != nil || at > ms || ms-at > int64(30*time.Minute/time.Millisecond) || (quoted != "" && prev.MessageID != quoted) || prev.Deleted || prev.UpperMessageID != "" || prev.SenderType != "app" || prev.SenderID == "" || (prev.SenderID != bot.AppID && prev.SenderID != bot.BotOpenID) {
 		return ""
 	}
 	text, _ := lark.PriorBranchOfferText(prev.MessageType, prev.Content)
 	return text
 }
 
-func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+func (h *Handler) requireFeishuExpertTurn(w http.ResponseWriter, r *http.Request) (branchChatTurn, bool) {
 	t, err := h.branchChatTurn(r)
 	if err != nil {
 		if errors.Is(err, errBranchChat) || errors.Is(err, pgx.ErrNoRows) || errors.Is(err, lark.ErrInstallationNotFound) {
@@ -303,6 +306,15 @@ func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Reques
 		} else {
 			writeError(w, 500, "无法核对飞书私聊身份")
 		}
+		return t, false
+	}
+	return t, true
+}
+
+func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	t, ok := h.requireFeishuExpertTurn(w, r)
+	if !ok {
 		return
 	}
 	filter := ""
@@ -335,23 +347,8 @@ func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Reques
 		writeError(w, 400, "无法确定原 Bug")
 		return
 	}
-	creds, err := t.inst.Credentials(h.LarkInstallations)
-	if err != nil {
-		writeError(w, 503, "暂时无法核实飞书原消息")
-		return
-	}
-	received, err := h.LarkAPIClient.GetMessage(ctx, creds, t.delivery.ChannelMessageID.String)
-	if err != nil {
-		writeError(w, 503, "暂时无法核实飞书原消息，请勿报告已确认")
-		return
-	}
-	if len(received) != 1 {
-		writeError(w, 403, errBranchChat.Error())
-		return
-	}
-	m := received[0]
-	if m.MessageID != t.delivery.ChannelMessageID.String || m.Deleted || m.UpperMessageID != "" || m.SenderType != "user" || m.SenderID != t.delivery.ChannelSenderID.String {
-		writeError(w, 403, errBranchChat.Error())
+	m, creds, ok := h.currentExpertMessage(ctx, w, t)
+	if !ok {
 		return
 	}
 	text, ok := lark.OwnSelectionText(m.MessageType, m.Content)
@@ -389,4 +386,24 @@ func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, 200, map[string]any{"confirmed": true, "reply": reply})
+}
+
+func (h *Handler) currentExpertMessage(ctx context.Context, w http.ResponseWriter, t branchChatTurn) (lark.LarkMessage, lark.InstallationCredentials, bool) {
+	var rows []lark.LarkMessage
+	creds, err := t.inst.Credentials(h.LarkInstallations)
+	if err == nil {
+		rows, err = h.LarkAPIClient.GetMessage(ctx, creds, t.delivery.ChannelMessageID.String)
+	}
+	if err != nil {
+		writeError(w, 503, "暂时无法核实这条飞书消息，请稍后重试")
+		return lark.LarkMessage{}, creds, false
+	}
+	if len(rows) == 1 {
+		m := rows[0]
+		if m.MessageID == t.delivery.ChannelMessageID.String && !m.Deleted && m.UpperMessageID == "" && m.SenderType == "user" && m.SenderID == t.delivery.ChannelSenderID.String {
+			return m, creds, true
+		}
+	}
+	writeError(w, 403, errBranchChat.Error())
+	return lark.LarkMessage{}, creds, false
 }

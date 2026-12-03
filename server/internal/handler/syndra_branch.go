@@ -1,12 +1,10 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
-	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -15,18 +13,6 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
-
-func (h *Handler) syndraIssueBranchOverride(ctx context.Context, bug db.Issue, scope externalissue.BranchScope) (string, string, error) {
-	var text, id string
-	err := h.DB.QueryRow(ctx, `SELECT c.content,c.id::text FROM comment c JOIN comment p
-		ON p.id=c.parent_id AND p.workspace_id=c.workspace_id AND p.issue_id=c.issue_id
-		WHERE c.workspace_id=$1 AND c.issue_id=$2 AND c.author_type='member' AND c.author_id=$3
-		AND c.deleted_at IS NULL AND p.deleted_at IS NULL AND p.author_type='agent'
-		AND strpos(chr(10)||p.content||chr(10),chr(10)||$4||chr(10))>0
-		AND p.content NOT LIKE '%[syndra-branch:%[syndra-branch:%' AND c.content LIKE '仅本单 %'
-		ORDER BY c.created_at DESC,c.id DESC LIMIT 1`, bug.WorkspaceID, bug.ID, scope.Member, scope.Marker()).Scan(&text, &id)
-	return strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(text, "仅本单 ")), `\_`, "_"), id, err
-}
 
 func branchError(w http.ResponseWriter, err error) {
 	if errors.Is(err, externalissue.ErrBranchInput) {
@@ -60,12 +46,17 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Repo            string
 		Candidates      []string
-		MissingDecision string `json:"missing_decision"`
-		TestPR          string `json:"test_pr"`
-		TestHead        string `json:"test_head"`
+		MissingDecision string                     `json:"missing_decision"`
+		TestPR          string                     `json:"test_pr"`
+		TestHead        string                     `json:"test_head"`
+		Review          *externalissue.ReviewInput `json:"code_review"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&in); err != nil {
 		writeError(w, 400, "invalid branch request")
+		return
+	}
+	if in.TestPR != "" || in.TestHead != "" {
+		writeError(w, 409, "test promotion retired; review the fix and ask the owner for a PR target")
 		return
 	}
 	for _, c := range in.Candidates {
@@ -86,7 +77,7 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 	// must not let a run started for the previous member use the new default.
 	if actorType == "agent" {
 		task, valid := h.taskFromRequestHeader(r)
-		if !valid || task.IssueID != bug.ID || task.AgentID != bug.AssigneeID || uuidToString(task.AgentID) != actorID || bug.AssigneeType.String != "agent" || ((in.TestPR != "" || in.TestHead != "") && (task.Status != "running" || task.ChatSessionID.Valid)) {
+		if !valid || task.IssueID != bug.ID || task.AgentID != bug.AssigneeID || uuidToString(task.AgentID) != actorID || bug.AssigneeType.String != "agent" || (in.Review != nil && (task.Status != "running" || task.ChatSessionID.Valid)) {
 			writeError(w, 403, "not the assigned bug task")
 			return
 		}
@@ -121,9 +112,8 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 	if manual {
 		result["manual_repair"] = true
 	}
-	submit := in.TestPR != "" || in.TestHead != ""
-	if submit && (!manual || actorType != "agent" || r.Header.Get("X-Actor-Source") != "task_token") {
-		writeError(w, 403, "requires the assigned manual repair run")
+	if in.Review != nil && (actorType != "agent" || r.Header.Get("X-Actor-Source") != "task_token") {
+		writeError(w, 403, "requires the assigned repair run")
 		return
 	}
 	resolved := func(state, branch, decision string) {
@@ -132,19 +122,34 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 409, "choose a development branch distinct from test")
 			return
 		}
-		if submit {
-			review, e := h.registerManualTestReview(ctx, bug, scope, branch, decision, in.TestPR, in.TestHead)
+		if in.Review != nil {
+			ws, e := h.Queries.GetWorkspace(ctx, bug.WorkspaceID)
 			if e != nil {
 				branchError(w, e)
 				return
 			}
-			result["test_review"] = review
+			task, valid := h.taskFromRequestHeader(r)
+			if !valid {
+				writeError(w, 403, "missing review run")
+				return
+			}
+			review, e := h.registerBugCodeReview(ctx, bug, scope, branch, decision, service.IssueIdentifier(ws.IssuePrefix, bug.Number), task.ID, *in.Review)
+			if e != nil {
+				branchError(w, e)
+				return
+			}
+			result["code_review"] = review
+		} else if review, ok, e := externalissue.ReadBugReview(ctx, h.Queries, bug, scope, branch, decision); e != nil {
+			branchError(w, e)
+			return
+		} else if ok {
+			result["code_review"] = review
 		}
 		writeJSON(w, 200, result)
 	}
 	// Only a member reply in this bug's current scope is an override. The
 	// parent binds the compact human reply to the repo/version on that turn.
-	branchOverride, id, err := h.syndraIssueBranchOverride(ctx, bug, scope)
+	branchOverride, id, err := externalissue.BugBranchOverride(ctx, h.Queries, bug, scope)
 	if err == nil {
 		if !externalissue.ValidBranch(branchOverride) {
 			writeError(w, 409, "invalid per-issue branch; ask the current assignee to correct it")

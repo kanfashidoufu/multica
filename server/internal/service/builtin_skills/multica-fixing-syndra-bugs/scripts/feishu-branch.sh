@@ -29,6 +29,14 @@ case "$base" in http://*|https://*) ;; *) echo 'Invalid task server URL.' >&2; e
 endpoint="${base%/}/api/issues/syndra-feishu-branches"
 args=(--max-time 25)
 case "${1:-}" in
+  repair-context)
+    [[ $# == 1 ]] || exit 2
+    endpoint="${base%/}/api/issues/syndra-feishu-repair" ;;
+  repair)
+    [[ $# == 2 || $# == 3 ]] || exit 2
+    endpoint="${base%/}/api/issues/syndra-feishu-repair"
+    body=$(jq -cn --arg snapshot "$2" --arg issue "${3:-}" '{snapshot:$snapshot,issue:$issue}')
+    args+=(--header 'Content-Type: application/json' --data-binary "$body") ;;
   options)
     [[ $# == 1 || $# == 2 ]] || exit 2
     if [[ $# == 2 ]]; then args+=(--get --data-urlencode "issue=$2"); fi ;;
@@ -36,7 +44,7 @@ case "${1:-}" in
     [[ $# == 5 ]] || exit 2
     body=$(jq -cn --arg issue "$2" --arg repo "$3" --arg branch "$4" --arg fragment "$5" --arg op "$1" '{issue:$issue,repo:$repo,branch:$branch,fragment:$fragment,replace:($op=="replace")}')
     args+=(--header 'Content-Type: application/json' --data-binary "$body") ;;
-  *) echo 'Use options, or choose|replace ISSUE REPO BRANCH CURRENT_USER_WORDS.' >&2; exit 2 ;;
+  *) echo 'Use repair-context, repair SNAPSHOT [ISSUE], options, or choose|replace ISSUE REPO BRANCH CURRENT_USER_WORDS.' >&2; exit 2 ;;
 esac
 # The bearer stays off argv. Never follow redirects or load a personal curlrc.
 printf 'Authorization: Bearer %s\n' "$branch_bearer" |

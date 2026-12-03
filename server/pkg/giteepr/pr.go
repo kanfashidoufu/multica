@@ -17,34 +17,42 @@ import (
 	"strings"
 )
 
+const (
+	ExpertWorkspace = "qtb-fe"
+	ExpertName      = "bug修复专家"
+)
+
 type GiteePRRequest struct {
-	Issue     string `json:"issue"`
-	Operation string `json:"operation"`
-	Repo      string `json:"repo"`
-	Base      string `json:"base"`
-	Head      string `json:"head"`
-	SHA       string `json:"sha"`
-	Title     string `json:"title"`
-	Body      string `json:"body"`
-	Number    int    `json:"number"`
+	Issue      string `json:"issue"`
+	Operation  string `json:"operation"`
+	Repo       string `json:"repo"`
+	Base       string `json:"base"`
+	Head       string `json:"head"`
+	SHA        string `json:"sha"`
+	Title      string `json:"title"`
+	Body       string `json:"body"`
+	Number     int    `json:"number"`
+	ReviewCode string `json:"review_code,omitempty"`
 }
 
 var giteeRepo = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+func IsTaskBranch(head, key string) bool {
+	return key != "" && regexp.MustCompile(`(?i)(^|[^a-z0-9])`+regexp.QuoteMeta(key)+`([^a-z0-9]|$)`).MatchString(head)
+}
 
 func (p GiteePRRequest) Valid(key string) bool {
 	if !giteeRepo.MatchString(p.Repo) || key == "" || p.Issue != key || p.Base == "" || !fullSHA.MatchString(p.SHA) {
 		return false
 	}
 	switch p.Operation {
-	case "ensure-test":
-		return p.Head != "" && p.Base == "test" && p.Head != p.Base && strings.TrimSpace(p.Title) != "" && len(p.Title) <= 512 && len(p.Body) <= 24000
-	case "check-test":
-		return p.Number > 0 && p.Base == "test" && p.Head != "" && p.Head != p.Base
-	case "ensure":
+	case "record-pr":
+		return p.Number > 0 && p.Base != p.Head && IsTaskBranch(p.Head, key)
+	case "ensure", "authorize":
 		// A repair run may propose only its own task branch, never open a PR
 		// on somebody else's arbitrary ref with the service credential.
-		return p.Head != "" && p.Base != p.Head && regexp.MustCompile(`(?i)(^|[^a-z0-9])`+regexp.QuoteMeta(key)+`([^a-z0-9]|$)`).MatchString(p.Head) && strings.TrimSpace(p.Title) != "" && len(p.Title) <= 512 && len(p.Body) <= 24000
+		return p.Head != "" && p.Base != p.Head && IsTaskBranch(p.Head, key) && strings.TrimSpace(p.Title) != "" && len(p.Title) <= 512 && len(p.Body) <= 24000
 	case "proof":
 		return p.Number > 0
 	}
@@ -102,7 +110,7 @@ func GiteePR(ctx context.Context, client http.Client, token string, p GiteePRReq
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("Gitee HTTP %d: check service account repository access and PR state", resp.StatusCode)
+			return fmt.Errorf("Gitee HTTP %d: check the configured Gitee account's repository access and PR state", resp.StatusCode)
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(dst); err != nil {
 			return errors.New("could not verify Gitee response")
@@ -113,20 +121,23 @@ func GiteePR(ctx context.Context, client http.Client, token string, p GiteePRReq
 }
 
 // RunOnHost is called by the daemon only after the server authorized the live
-// issue run. Use the service user's existing Gitee API identity (not SSH, a
-// browser session or the user's personal Multica identity).
-func RunOnHost(ctx context.Context, p GiteePRRequest, key string) (GiteePRResult, error) {
+// issue run. The claimed agent's PR identity takes precedence over host
+// credentials; a rejected credential must not retry as a different user.
+func RunOnHost(ctx context.Context, client http.Client, p GiteePRRequest, key, agentToken string) (GiteePRResult, error) {
 	if !p.Valid(key) {
 		return GiteePRResult{}, errors.New("invalid Gitee operation")
 	}
+	if agentToken != "" {
+		return GiteePR(ctx, client, agentToken, p, key)
+	}
 	for _, name := range []string{"GITEE_ACCESS_TOKEN", "GITEE_TOKEN"} {
 		if token := os.Getenv(name); token != "" {
-			return GiteePR(ctx, http.Client{}, token, p, key)
+			return GiteePR(ctx, client, token, p, key)
 		}
 	}
 	bin, err := exec.LookPath("gitee")
 	if err != nil || !filepath.IsAbs(bin) {
-		return GiteePRResult{}, errors.New("runtime service user has no Gitee CLI on PATH or configured Gitee API credential; SSH alone cannot create a PR")
+		return GiteePRResult{}, errors.New("no Gitee PR credential: configure GITEE_TOKEN on the repair agent and start a new run, or configure the runtime service user's Gitee API credential or CLI; SSH alone cannot create a PR")
 	}
 	return operate(p, func(method, path string, body any, dst any) error {
 		args := []string{"api", "/repos/" + p.Repo + path, "--hostname", "gitee.com", "--no-tui"}
@@ -152,8 +163,11 @@ func RunOnHost(ctx context.Context, p GiteePRRequest, key string) (GiteePRResult
 
 func operate(p GiteePRRequest, call func(string, string, any, any) error) (GiteePRResult, error) {
 	var out GiteePRResult
+	if p.Operation == "authorize" || p.Operation == "record-pr" {
+		return out, errors.New("authorization does not call Gitee")
+	}
 	var pr giteePull
-	if p.Operation == "ensure" || p.Operation == "ensure-test" {
+	if p.Operation == "ensure" {
 		v := url.Values{"state": {"open"}, "head": {p.Head}, "base": {p.Base}, "per_page": {"100"}}
 		var rows []giteePull
 		if err := call("GET", "/pulls?"+v.Encode(), nil, &rows); err != nil {
@@ -188,9 +202,6 @@ func operate(p GiteePRRequest, call func(string, string, any, any) error) (Gitee
 	} else {
 		if err := call("GET", "/pulls/"+strconv.Itoa(p.Number), nil, &pr); err != nil {
 			return out, err
-		}
-		if p.Operation == "check-test" && (pr.Number != p.Number || pr.State != "open" || pr.Head.Ref != p.Head) {
-			return out, errors.New("not the proposed open test PR")
 		}
 		if p.Operation == "proof" && (pr.Number != p.Number || pr.State != "merged" || pr.MergedAt == "") {
 			return out, errors.New("Gitee has not confirmed the PR is merged")

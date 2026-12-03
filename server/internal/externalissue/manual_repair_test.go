@@ -40,13 +40,17 @@ func TestSyndraManualRepairMirrorLifecycle(t *testing.T) {
 			if bug.AssigneeID != owner.User.ID || bugAutomationEnrolled(bug.Metadata) {
 				t.Fatal("import auto-started repair")
 			}
-			if _, _, err := i.DelegateManualRepair(ctx, bug, expert.ID, owner.User.ID, ""); err != nil {
+			turn := f.Task(t, util.UUIDToString(expert.ID), testutil.Cols{"runtime_id": expert.RuntimeID, "status": "completed"})
+			if _, _, err := i.DelegateManualRepair(ctx, bug, expert.ID, owner.User.ID, nil, &RepairChatRequest{Text: "处理这个问题", TaskID: util.MustParseUUID(turn), CheckTurn: func(*db.Queries) error { return nil }}); err != nil {
 				t.Fatal(err)
 			}
 			f.Exec(t, "UPDATE issue SET status='in_review' WHERE id=$1", bug.ID)
 			saved := push()
 			if saved.Status != "in_review" || saved.AssigneeID != expert.ID || bugAutomationEnrolled(saved.Metadata) || !strings.Contains(saved.Description.String, manualAcceptance) {
 				t.Fatal("sync lost manual repair or enabled automatic pilot")
+			}
+			if err := q.PutBugCodeReview(ctx, db.PutBugCodeReviewParams{WorkspaceID: fx.Workspace.ID, IssueID: bug.ID, Repo: "gitee.com/example/r", MemberID: owner.User.ID, AgentID: expert.ID, Review: []byte(`{"action":"request_pr","target":"test"}`)}); err != nil {
+				t.Fatal(err)
 			}
 			switch change {
 			case "owner":
@@ -59,6 +63,9 @@ func TestSyndraManualRepairMirrorLifecycle(t *testing.T) {
 				req.Payload.Items[0].Status = change
 			}
 			after := push()
+			if f.Count(t, "SELECT count(*) FROM local_syndra_code_review WHERE issue_id=$1", bug.ID) != 0 {
+				t.Fatal("source change retained the old PR permission")
+			}
 			if after.AssigneeType.String != "member" || f.Count(t, "SELECT count(*) FROM local_syndra_manual_repair WHERE issue_id=$1", bug.ID) != 0 || f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND status='cancelled'", bug.ID) != 1 {
 				t.Fatal("old manual authority/run survived", after.Status, after.AssigneeType)
 			}

@@ -125,7 +125,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		call("task_token", first["confirmation_issue_id"].(string), "example/backend", base, 403)
 		call("task_token", bug, "example/unregistered", base, 403)
 		call("task_token", bug, "example/backend", "wrong", 409)
-		call("task_token", bug, "example/backend", base, 200)
+		call("task_token", bug, "example/backend", base, 409) // Branch selection alone cannot open a PR.
 	})
 
 	inst := engine.ResolvedInstallation{WorkspaceID: parseUUID(ws), ID: parseUUID(uuid.NewString()), AgentID: parseUUID(expert), Active: true}

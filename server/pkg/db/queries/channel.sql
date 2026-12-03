@@ -544,8 +544,11 @@ RETURNING *;
 -- user for this installation? With the member-FK removed, a row's
 -- existence no longer proves current workspace membership — the dispatcher
 -- re-checks membership after this lookup.
-SELECT * FROM channel_user_binding
-WHERE installation_id = $1 AND channel_user_id = $2;
+SELECT b.* FROM channel_user_binding b
+WHERE b.installation_id = $1 AND b.channel_user_id = $2
+AND (NOT (b.config ? 'syndra_app_id') OR EXISTS (
+    SELECT 1 FROM channel_installation ci WHERE ci.id=b.installation_id
+    AND ci.config->>'app_id'=b.config->>'syndra_app_id'));
 
 -- name: FindChannelBindingForMember :one
 -- Outbound notification lookup: given a Multica member and a channel_type,
@@ -562,6 +565,7 @@ JOIN channel_installation ci ON ci.id = b.installation_id
 WHERE b.workspace_id = sqlc.arg('workspace_id')
   AND b.multica_user_id = sqlc.arg('multica_user_id')
   AND b.channel_type = sqlc.arg('channel_type')
+  AND (NOT (b.config ? 'syndra_app_id') OR ci.config->>'app_id'=b.config->>'syndra_app_id')
   AND ci.status = 'active'
 ORDER BY b.bound_at DESC
 LIMIT 1;
@@ -595,6 +599,7 @@ WHERE b.workspace_id = sqlc.arg('workspace_id')
   AND b.channel_type = sqlc.arg('channel_type')
   AND ci.channel_type = sqlc.arg('channel_type')
   AND ci.agent_id = sqlc.arg('agent_id')
+  AND (NOT (b.config ? 'syndra_app_id') OR ci.config->>'app_id'=b.config->>'syndra_app_id')
   AND ci.status = 'active'
 ORDER BY b.bound_at DESC
 LIMIT 1;

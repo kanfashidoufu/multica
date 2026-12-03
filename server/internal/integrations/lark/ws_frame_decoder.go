@@ -111,6 +111,14 @@ func (d *LarkJSONFrameDecoder) Decode(payload []byte, inst Installation) (Inboun
 	if inst.BotUnionID.Valid {
 		botUnionID = inst.BotUnionID.String
 	}
+	if inst.ID.Valid && msg.ChatType == ChatTypeP2P && evt.Sender.SenderType == "user" && validReceiptMessage(inst, msg) {
+		tenant := evt.Sender.TenantKey
+		if tenant != "" && (inst.TenantKey.String == "" || inst.TenantKey.String == tenant) &&
+			(env.Header.TenantKey == tenant || env.Header.TenantKey == "" && inst.TenantKey.String == tenant) &&
+			(evt.Sender.SenderID.UserID != "" || evt.Sender.SenderID.UnionID != "") {
+			msg.SenderEvidence = &SenderEvidence{InstallationID: inst.ID.String(), Generation: inst.BindingGeneration, TenantKey: tenant, UserID: evt.Sender.SenderID.UserID, UnionID: evt.Sender.SenderID.UnionID}
+		}
+	}
 
 	// text + post are flattened synchronously here (no external calls — the
 	// decoder must stay fast and dependency-free). merge_forward leaves Body

@@ -91,44 +91,12 @@ func TestGiteePRVerifiedProviderLifecycle(t *testing.T) {
 	}
 }
 
-func TestGiteeManualTestPR(t *testing.T) {
-	p := GiteePRRequest{Issue: "QTB-42", Operation: "ensure-test", Repo: "example/work", Base: "test", Head: "v3_开发", SHA: strings.Repeat("a", 40), Title: "QTB-42 to test"}
-	pr := giteePull{Number: 7, URL: "https://gitee.com/example/work/pulls/7", State: "open"}
-	pr.Base.Ref, pr.Head.Ref, pr.Head.SHA, pr.Base.Repo.FullName, pr.Head.Repo.FullName = p.Base, p.Head, p.SHA, p.Repo, p.Repo
-	call := func(method, path string, _ any, dst any) error {
-		if method != "GET" {
-			t.Fatalf("unexpected mutation: %s", method)
+func TestGiteeRetiredPromotionOperations(t *testing.T) {
+	p := GiteePRRequest{Issue: "QTB-42", Repo: "example/work", Base: "test", Head: "feature/v3", SHA: strings.Repeat("a", 40), Title: "test", Number: 7}
+	for _, op := range []string{"ensure-test", "check-test", "merge"} {
+		p.Operation = op
+		if p.Valid(p.Issue) {
+			t.Fatal("accepted retired promotion", op)
 		}
-		if strings.HasPrefix(path, "/pulls?") {
-			*dst.(*[]giteePull) = []giteePull{pr}
-		} else if path == "/pulls/7" {
-			*dst.(*giteePull) = pr
-		} else {
-			t.Fatalf("unexpected provider path: %s", path)
-		}
-		return nil
-	}
-	if !p.Valid(p.Issue) {
-		t.Fatal("version branch incorrectly required an issue key")
-	}
-	if _, err := operate(p, call); err != nil {
-		t.Fatal(err)
-	}
-	p.Operation, p.Number = "check-test", 7
-	if _, err := operate(p, call); err != nil {
-		t.Fatal(err)
-	}
-	pr.Head.SHA = strings.Repeat("b", 40)
-	if _, err := operate(p, call); err == nil {
-		t.Fatal("accepted changed version head")
-	}
-	pr.Head.Ref = "other"
-	pr.Head.SHA = p.SHA
-	if _, err := operate(p, call); err == nil {
-		t.Fatal("accepted another version with same commit")
-	}
-	p.Base = "prod"
-	if p.Valid(p.Issue) {
-		t.Fatal("accepted non-test destination")
 	}
 }

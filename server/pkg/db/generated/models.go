@@ -1624,6 +1624,17 @@ type LocalSyndraBugCompletion struct {
 	AvailableAt pgtype.Timestamptz `json:"available_at"`
 }
 
+type LocalSyndraCodeReview struct {
+	WorkspaceID    pgtype.UUID `json:"workspace_id"`
+	IssueID        pgtype.UUID `json:"issue_id"`
+	Repo           string      `json:"repo"`
+	MemberID       pgtype.UUID `json:"member_id"`
+	AgentID        pgtype.UUID `json:"agent_id"`
+	Review         []byte      `json:"review"`
+	InstallationID pgtype.UUID `json:"installation_id"`
+	MessageID      pgtype.Text `json:"message_id"`
+}
+
 type LocalSyndraFeishuIssueTopic struct {
 	InstallationID pgtype.UUID `json:"installation_id"`
 	MemberID       pgtype.UUID `json:"member_id"`

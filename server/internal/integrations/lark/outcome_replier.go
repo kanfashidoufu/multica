@@ -88,15 +88,16 @@ func NewNoopOutcomeReplier(log *slog.Logger) OutcomeReplier {
 // supervisor goroutines; all dependencies must be goroutine-safe
 // (the standard implementations are).
 type LarkOutcomeReplier struct {
-	issueTarget  func(context.Context, Installation, InboundMessage, DispatchResult) (ReplyTarget, error)
-	client       APIClient
-	bindingSvc   BindingTokenMinter
-	credentials  CredentialsResolver
-	queries      OutcomeReplierQueries
-	appURL       string // e.g. https://multica.example, trailing slash trimmed
-	bindingPath  string // path component of the binding URL, default "/lark/bind"
-	noticeHeader string // header text used by the offline/archived cards
-	log          *slog.Logger
+	bindingTopicHint func(context.Context, Installation) bool
+	issueTarget      func(context.Context, Installation, InboundMessage, DispatchResult) (ReplyTarget, error)
+	client           APIClient
+	bindingSvc       BindingTokenMinter
+	credentials      CredentialsResolver
+	queries          OutcomeReplierQueries
+	appURL           string // e.g. https://multica.example, trailing slash trimmed
+	bindingPath      string // path component of the binding URL, default "/lark/bind"
+	noticeHeader     string // header text used by the offline/archived cards
+	log              *slog.Logger
 }
 
 // OutcomeReplierConfig wires the production replier. AppURL is the Multica web
@@ -107,14 +108,15 @@ type LarkOutcomeReplier struct {
 // binding flow can only log the open_id, not produce a clickable card. The
 // other fields default at construction.
 type OutcomeReplierConfig struct {
-	IssueTarget func(context.Context, Installation, InboundMessage, DispatchResult) (ReplyTarget, error)
-	APIClient   APIClient
-	BindingSvc  BindingTokenMinter
-	Credentials CredentialsResolver
-	Queries     OutcomeReplierQueries
-	AppURL      string
-	BindingPath string
-	Logger      *slog.Logger
+	BindingTopicHint func(context.Context, Installation) bool
+	IssueTarget      func(context.Context, Installation, InboundMessage, DispatchResult) (ReplyTarget, error)
+	APIClient        APIClient
+	BindingSvc       BindingTokenMinter
+	Credentials      CredentialsResolver
+	Queries          OutcomeReplierQueries
+	AppURL           string
+	BindingPath      string
+	Logger           *slog.Logger
 }
 
 // NewLarkOutcomeReplier validates the configuration and returns the
@@ -143,15 +145,16 @@ func NewLarkOutcomeReplier(cfg OutcomeReplierConfig) OutcomeReplier {
 		bindingPath = "/" + bindingPath
 	}
 	return &LarkOutcomeReplier{
-		client:       cfg.APIClient,
-		bindingSvc:   cfg.BindingSvc,
-		credentials:  cfg.Credentials,
-		queries:      cfg.Queries,
-		issueTarget:  cfg.IssueTarget,
-		appURL:       strings.TrimRight(cfg.AppURL, "/"),
-		bindingPath:  bindingPath,
-		noticeHeader: "Multica",
-		log:          log,
+		bindingTopicHint: cfg.BindingTopicHint,
+		client:           cfg.APIClient,
+		bindingSvc:       cfg.BindingSvc,
+		credentials:      cfg.Credentials,
+		queries:          cfg.Queries,
+		issueTarget:      cfg.IssueTarget,
+		appURL:           strings.TrimRight(cfg.AppURL, "/"),
+		bindingPath:      bindingPath,
+		noticeHeader:     "Multica",
+		log:              log,
 	}
 }
 
@@ -169,12 +172,29 @@ func (r *LarkOutcomeReplier) Reply(ctx context.Context, inst Installation, msg I
 			r.log.Warn("lark: verified command reply failed", "installation_id", uuidString(inst.ID), "err", err)
 		}
 	case OutcomeNeedsBinding:
-		if err := r.sendBindingPrompt(ctx, inst, msg, res); err != nil {
+		err := r.sendBindingPrompt(ctx, inst, msg, res)
+		if err != nil {
 			r.log.Warn("lark outcome replier: binding prompt failed",
 				"installation_id", uuidString(inst.ID),
 				"open_id", string(res.SenderOpenID),
 				"err", err.Error(),
 			)
+		}
+		if msg.ChatType == ChatTypeP2P && (msg.ThreadID != "" || msg.RootID != "" || msg.ParentID != "") && msg.MessageID != "" && r.bindingTopicHint != nil && r.bindingTopicHint(ctx, inst) {
+			text := "我还没能确认你的 Multica 账号，绑定卡片已发到你和我的私聊主窗口。绑定后回这里再发一次就好。"
+			if err != nil {
+				text = "我还没能确认你的 Multica 账号，也没能确认绑定卡片是否发出。请先看一下私聊主窗口，没有卡片的话，发一条消息重试。"
+			}
+			creds, e := r.installationCredentials(inst)
+			if e == nil {
+				e = sendWithReplyFallback(r.log, "send binding topic hint", ReplyTarget{MessageID: msg.MessageID, InThread: msg.ThreadID != "" || msg.RootID != ""}, func(target ReplyTarget) error {
+					_, err := r.client.SendTextMessage(ctx, SendTextParams{InstallationID: creds, ChatID: msg.ChatID, ReplyTarget: target, Text: text})
+					return err
+				})
+			}
+			if e != nil {
+				r.log.Warn("lark: binding topic hint failed", "installation_id", uuidString(inst.ID), "err", e)
+			}
 		}
 	case OutcomeAgentOffline:
 		if err := r.sendChatNotice(ctx, inst, msg, agentOfflineCopy); err != nil {

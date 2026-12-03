@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,116 @@ import (
 	"strings"
 	"testing"
 )
+
+type repairPRTransport func(*http.Request) (*http.Response, error)
+
+func (f repairPRTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGiteeRepairUsesClaimedAgentIdentity(t *testing.T) {
+	const issue = "00000000-0000-4000-8000-000000000001"
+	const code = "0123456789ab"
+	const personal = "fixture-agent-private"
+	const host = "fixture-service-private"
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const pull = `{"number":7,"html_url":"https://gitee.com/example/work/pulls/7","state":"open","head":{"ref":"bug/QTB-1-fix","sha":"` + sha + `","repo":{"full_name":"example/work"}},"base":{"ref":"v1","repo":{"full_name":"example/work"}}}`
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GITEE_ACCESS_TOKEN", "")
+	t.Setenv("GITEE_TOKEN", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(b), personal) || strings.Contains(string(b), host) || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer mat_") {
+			t.Error("provider credential reached Multica")
+		}
+		if r.Header.Get("Authorization") == "Bearer mat_denied" {
+			w.WriteHeader(403)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"authorized": true, "issue_key": "QTB-1", "review_code": code})
+	}))
+	defer srv.Close()
+	d := &Daemon{client: NewClient(srv.URL)}
+	agent := &AgentData{Name: "bug修复专家", CustomEnv: map[string]string{"GITEE_TOKEN": "  " + personal + "  ", "OTHER": "kept"}}
+	claim := Task{ID: "turn-a", WorkspaceSlug: "qtb-fe", IssueID: issue, Agent: agent}
+	scope := activeRepoCheckoutTask{TaskID: claim.ID, IssueID: issue, giteePRToken: takeRepairPRToken(&claim)}
+	if _, leaked := claim.Agent.CustomEnv["GITEE_TOKEN"]; leaked || claim.Agent.CustomEnv["OTHER"] != "kept" || agent.CustomEnv["GITEE_TOKEN"] == "" {
+		t.Fatal("credential isolation changed the shared snapshot or other settings")
+	}
+	d.registerActiveRepoCheckoutTask("mat_a", scope)
+	d.registerActiveRepoCheckoutTask("mat_denied", scope)
+	claim.IssueID = ""
+	claim.Agent = agent
+	if takeRepairPRToken(&claim) != "" || claim.Agent.CustomEnv["GITEE_TOKEN"] != "" {
+		t.Fatal("chat retained the PR credential")
+	}
+	for _, peer := range []Task{{WorkspaceSlug: "other", IssueID: issue, Agent: agent}, {WorkspaceSlug: "qtb-fe", IssueID: issue, Agent: &AgentData{Name: "another agent", CustomEnv: agent.CustomEnv}}} {
+		if takeRepairPRToken(&peer) != "" || peer.Agent.CustomEnv["GITEE_TOKEN"] == "" {
+			t.Fatal("other agents' environment changed")
+		}
+	}
+	d.registerActiveRepoCheckoutTask("mat_b", activeRepoCheckoutTask{TaskID: "turn-b", IssueID: issue})
+	wantToken := personal
+	status, calls, creates := 200, 0, 0
+	client := http.Client{Transport: repairPRTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.Scheme != "https" || r.URL.Host != "gitee.com" || r.Header.Get("Authorization") != "Bearer "+wantToken || strings.Contains(r.URL.String(), wantToken) {
+			t.Fatal("wrong credential or destination")
+		}
+		body := ""
+		switch {
+		case status != 200:
+			body = "private provider diagnostic: " + wantToken
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls"):
+			body = "[]"
+			if creates > 0 {
+				body = "[" + pull + "]"
+			}
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/branches/bug/QTB-1-fix"):
+			body = `{"commit":{"sha":"` + sha + `"}}`
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/pulls"):
+			creates++
+			body = pull
+		default:
+			t.Fatal("unexpected provider call")
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})}
+	call := func(mat, op string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/repo/syndra-gitee-pr", strings.NewReader(`{"issue":"QTB-1","operation":"`+op+`","review_code":"`+code+`","repo":"example/work","head":"bug/QTB-1-fix","base":"v1","sha":"`+sha+`","title":"fix","GITEE_TOKEN":"body-must-not-set-identity"}`))
+		req.Header.Set("Authorization", "Bearer "+mat)
+		w := httptest.NewRecorder()
+		d.giteeRepairPRHandler(client)(w, req)
+		body := w.Body.String()
+		if w.Code != want || strings.Contains(body, personal) || strings.Contains(body, host) {
+			t.Fatalf("unexpected PR response (HTTP %d); body omitted", w.Code)
+		}
+		return body
+	}
+	call("mat_denied", "ensure", 403)
+	call("mat_a", "authorize", 200)
+	call("mat_b", "ensure", 502) // No host identity, and cannot borrow turn-a's token.
+	if calls != 0 {
+		t.Fatal("provider reached before authorization or without credentials")
+	}
+	call("mat_a", "ensure", 200) // Agent setting alone, no daemon env or CLI.
+	t.Setenv("GITEE_TOKEN", host)
+	call("mat_a", "ensure", 200)
+	if creates != 1 || calls != 4 {
+		t.Fatal("did not create then reuse a single PR")
+	}
+	status = 403
+	if b := call("mat_a", "ensure", 502); !strings.Contains(b, "Gitee HTTP 403") || calls != 5 {
+		t.Fatal("provider refusal lost or retried as another account")
+	}
+	status = 200
+	wantToken = host
+	call("mat_b", "ensure", 200) // No agent override: existing host fallback remains.
+	d.clearActiveRepoCheckoutTask("mat_a")
+	call("mat_a", "ensure", 401)
+	if calls != 6 {
+		t.Fatal("inactive turn reached provider")
+	}
+}
 
 func TestGiteeRepairUsesHostCLIOnlyAfterActiveTaskAuthorization(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -43,16 +154,16 @@ esac
 			w.WriteHeader(403)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"authorized": true, "issue_key": "QTB-1"})
+		json.NewEncoder(w).Encode(map[string]any{"authorized": true, "issue_key": "QTB-1", "review_code": "0123456789ab"})
 	}))
 	defer srv.Close()
 	d := &Daemon{client: NewClient(srv.URL)}
 	call := func(token string, want int) {
 		t.Helper()
-		r := httptest.NewRequest("POST", "/repo/syndra-gitee-pr", strings.NewReader(`{"issue":"QTB-1","operation":"ensure","repo":"example/work","base":"v1","head":"bug/QTB-1-fix","sha":"`+sha+`","title":"fix"}`))
+		r := httptest.NewRequest("POST", "/repo/syndra-gitee-pr", strings.NewReader(`{"issue":"QTB-1","operation":"ensure","review_code":"0123456789ab","repo":"example/work","base":"v1","head":"bug/QTB-1-fix","sha":"`+sha+`","title":"fix"}`))
 		r.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
-		d.giteeRepairPRHandler()(w, r)
+		d.giteeRepairPRHandler(http.Client{})(w, r)
 		if w.Code != want {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}

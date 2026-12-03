@@ -38,7 +38,10 @@ type InboundMessage struct {
 	ChatType     ChatType
 	MessageID    string
 	SenderOpenID OpenID
-	Body         string
+	// Only the authenticated receive-event decoder sets these; text, quotes
+	// and mention targets are never sender identity evidence.
+	SenderEvidence *SenderEvidence `json:",omitempty"`
+	Body           string
 	// Content is the raw msg_type-specific JSON string Lark sends in
 	// event.message.content. Text/post decoding consumes it immediately; media
 	// ingestion keeps it so the adapter can extract image_key/file_key before
@@ -81,6 +84,14 @@ type InboundMessage struct {
 	// HasSelectedContext is set when enrichment renders an explicitly selected
 	// quote or forward; automatic recent context does not set it.
 	HasSelectedContext bool
+}
+
+type SenderEvidence struct {
+	InstallationID string
+	Generation     string
+	TenantKey      string
+	UserID         string
+	UnionID        string
 }
 
 // Outcome categorizes what the inbound pipeline decided. The OutcomeReplier
