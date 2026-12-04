@@ -121,7 +121,7 @@ func (s SyndraFeishuIdentity) ResolveSender(ctx context.Context, inst engine.Res
 	if unionMember.Valid && unionMember != user.ID {
 		return res, err
 	}
-	config, _ := json.Marshal(map[string]string{"source": "syndra_verified_sender", "syndra_app_id": bot.AppID})
+	config, _ := json.Marshal(map[string]string{"source": "syndra_verified_sender", "syndra_app_id": bot.AppID, "syndra_topic_app": bot.AppID, "syndra_topic_chat": msg.Source.ChatID})
 	_, e = q.CreateChannelUserBinding(ctx, db.CreateChannelUserBindingParams{WorkspaceID: inst.WorkspaceID, MulticaUserID: user.ID, InstallationID: inst.ID, ChannelType: "feishu", ChannelUserID: msg.Source.SenderID, Config: config})
 	if errors.Is(e, pgx.ErrNoRows) {
 		return res, err

@@ -15,7 +15,7 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
-const reviewAcceptance = "使用 multica-fixing-syndra-bugs。在独立 SSH worktree 的本单分支修复和验证，先通过 qtb-tech-design 调用 qtb-local-code-review 独立评审该提交。发现问题先在原飞书话题等当前负责人决定；按本人意见改后重新评审。只有本人明确指定目标分支才允许用 Gitee API 创建 PR，不推共享分支，不自动合并（包括 test）。"
+const reviewAcceptance = "使用 multica-fixing-syndra-bugs。在独立 SSH worktree 的本单分支修复和验证，先通过 qtb-tech-design 调用 qtb-local-code-review 独立评审该提交。发现问题先在原飞书话题等当前负责人决定；按本人意见改后重新评审。由负责人选择交付方式：指定目标可提 PR；明确要求直合才可把本次已评审提交直接合入已确认的版本分支或 test。未选择时不发布。"
 
 type ReviewInput struct {
 	Supersedes   string `json:"supersedes,omitempty"`
@@ -40,6 +40,7 @@ type BugReview struct {
 	Target         string      `json:"target,omitempty"`
 	Accepted       bool        `json:"risk_accepted,omitempty"`
 	PRURL          string      `json:"pr_url,omitempty"`
+	MergeSHA       string      `json:"merge_sha,omitempty"`
 	NoticeQueued   bool        `json:"notice_queued"`
 }
 
@@ -91,7 +92,15 @@ func ReadBugReview(ctx context.Context, q *db.Queries, bug db.Issue, scope Branc
 	return v, row.AgentID == bug.AssigneeID && row.MemberID.String() == scope.Member && v.Scope == scope && v.Branch == branch && v.BranchDecision == decision, nil
 }
 
-type ReviewReply struct{ Code, Action, Text, Target string }
+type ReviewReply struct {
+	Code, Action, Text, Target string
+	Expected                   *BugReview
+	Notice                     string
+}
+
+func (r BugReview) NeedsRiskAcceptance(direct bool) bool {
+	return r.Findings || (r.Verdict != "APPROVE" && !(direct && r.Verdict == "COMMENT"))
+}
 
 func BugBranchOverride(ctx context.Context, q *db.Queries, bug db.Issue, s BranchScope) (string, string, error) {
 	member, err := util.ParseUUID(s.Member)
@@ -128,16 +137,19 @@ func applyReviewReply(ctx context.Context, q *db.Queries, bug db.Issue, user, ex
 	if len(rows) == 0 {
 		return "这张 Bug 还没有你的有效评审，不会推代码或提 PR。", errBugRouteChanged
 	}
-	if d.Code == "" && len(rows) != 1 {
-		return "请引用要处理的那条评审通知，避免选错仓库。", errBugRouteChanged
+	if d.Code == "" || d.Expected == nil || d.Notice == "" {
+		return "", ErrBranchInput
 	}
 	for _, row := range rows {
 		var r BugReview
 		if e := json.Unmarshal(row.Review, &r); e != nil {
 			return "", e
 		}
-		if d.Code != "" && r.Code != d.Code {
+		if r.Code != d.Code {
 			continue
+		}
+		if r != *d.Expected || !row.MessageID.Valid || row.MessageID.String != d.Notice {
+			return "", ErrBranchInput
 		}
 		b, id, e := CurrentRepairBranch(ctx, q, bug, r.Scope)
 		if e != nil && !errors.Is(e, pgx.ErrNoRows) && !errors.Is(e, ErrBranchInput) {
@@ -147,10 +159,18 @@ func applyReviewReply(ctx context.Context, q *db.Queries, bug db.Issue, user, ex
 			return "开发分支已经变了，请在新分支上重新评审。旧决定未生效。", errBugRouteChanged
 		}
 		next := r
+		direct := d.Action == "direct_merge" || d.Action == "accept_merge"
+		if direct && (d.Target != r.Branch && d.Target != "test") {
+			return "直合仅限本单已确认的版本分支或 test；其他目标请提 PR。", errBugRouteChanged
+		}
+		if direct && r.Action == "merged" && r.Target == d.Target {
+			return fmt.Sprintf("本次修复已合入 %s：%s。", r.Target, r.MergeSHA), errBugRouteChanged
+		}
 		if r.Action == "opened" && (d.Action == "accept_pr" || d.Action == "request_pr") && r.Target == d.Target {
 			return "这个 PR 已创建：" + r.PRURL, errBugRouteChanged
 		}
 		next.PRURL = ""
+		next.MergeSHA = ""
 		switch d.Action {
 		case "hold", "accept":
 			next.Action, next.Target, next.Instruction, next.Accepted = d.Action, "", "", d.Action == "accept"
@@ -159,24 +179,27 @@ func applyReviewReply(ctx context.Context, q *db.Queries, bug db.Issue, user, ex
 				return "", ErrBranchInput
 			}
 			next.Action, next.Instruction, next.Target, next.Accepted = "revise", d.Text, "", false
-		case "request_pr", "accept_pr":
+		case "request_pr", "accept_pr", "direct_merge", "accept_merge":
 			if !ValidBranch(d.Target) || d.Target == r.Head {
 				return "", ErrBranchInput
 			}
 			if r.Action == "revise" {
 				return "已收到修改决定，请等这轮修改重新评审后再指定 PR 分支。", errBugRouteChanged
 			}
-			if (r.Findings || r.Verdict != "APPROVE") && !r.Accepted && d.Action != "accept_pr" {
+			if r.NeedsRiskAcceptance(direct) && !r.Accepted && d.Action != "accept_pr" && d.Action != "accept_merge" {
 				return "这次评审有待处理事项。可以回复“按评审修”、告诉我你的改法，或明确接受风险后指定 PR 目标。", errBugRouteChanged
 			}
 			next.Action, next.Target = "request_pr", d.Target
-			next.Accepted = r.Accepted || d.Action == "accept_pr"
+			if direct {
+				next.Action = "direct_merge"
+			}
+			next.Accepted = r.Accepted || d.Action == "accept_pr" || d.Action == "accept_merge"
 		default:
 			return "", ErrBranchInput
 		}
 		if next == r {
 			if d.Action == "hold" || d.Action == "accept" {
-				return "已记下，不会修改代码或提 PR。", errBugRouteChanged
+				return "已记下，不会修改代码或提 PR。", nil
 			}
 			busy, e := q.HasActiveTaskForIssueAndAgent(ctx, db.HasActiveTaskForIssueAndAgentParams{IssueID: bug.ID, AgentID: expert})
 			if e != nil {
@@ -185,7 +208,7 @@ func applyReviewReply(ctx context.Context, q *db.Queries, bug db.Issue, user, ex
 			if busy {
 				return "这条决定已经记下，不会重复启动任务。", errBugRouteChanged
 			}
-			return "已按这条决定重新安排任务；已有同源、同目标的 PR 会复用。", nil
+			return "已按这条决定重新安排任务，会先检查远端是否已交付。", nil
 		}
 		raw, e := json.Marshal(next)
 		if e != nil {
@@ -200,6 +223,9 @@ func applyReviewReply(ctx context.Context, q *db.Queries, bug db.Issue, user, ex
 		}
 		if next.Action == "request_pr" {
 			return fmt.Sprintf("已记下：从 %s 向 %s 提 PR，只创建请求，不合并。", r.Head, d.Target), err
+		}
+		if next.Action == "direct_merge" {
+			return fmt.Sprintf("已记下：将本次评审的提交直接合入 %s，不创建 PR。完成后回报远端结果。", d.Target), err
 		}
 		return "已记下你的改法，修改后会重新评审；不会自动提 PR。", err
 	}

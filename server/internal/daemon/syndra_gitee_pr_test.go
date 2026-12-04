@@ -16,6 +16,40 @@ type repairPRTransport func(*http.Request) (*http.Response, error)
 
 func (f repairPRTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestGiteeDirectMergeReceiptComesFromRuntime(t *testing.T) {
+	const issue = "00000000-0000-4000-8000-000000000001"
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	calls := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct{ Operation string }
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Error(err)
+		}
+		calls <- r.Header.Get("Authorization") + " " + r.URL.Path + " " + p.Operation
+		_ = json.NewEncoder(w).Encode(map[string]any{"authorized": true, "issue_key": "QTB-1", "review_code": "0123456789ab"})
+	}))
+	defer srv.Close()
+	d := &Daemon{client: NewClient(srv.URL)}
+	d.client.SetToken("runtime-fixture")
+	d.registerActiveRepoCheckoutTask("mat_a", activeRepoCheckoutTask{TaskID: "task-a", IssueID: issue, giteePRToken: "provider-fixture"})
+	c := http.Client{Transport: repairPRTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != "GET" || r.URL.Path != "/api/v5/repos/example/work/branches/test" || r.Header.Get("Authorization") != "Bearer provider-fixture" {
+			t.Fatal("unexpected Gitee request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"name":"test","protected":false,"commit":{"sha":"` + sha + `"}}`)), Header: make(http.Header)}, nil
+	})}
+	req := httptest.NewRequest("POST", "/repo/syndra-gitee-pr", strings.NewReader(`{"issue":"QTB-1","operation":"verify-direct","review_code":"0123456789ab","repo":"example/work","head":"bug/QTB-1-fix","base":"test","sha":"`+sha+`","integrated":"`+sha+`","target_before":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}`))
+	req.Header.Set("Authorization", "Bearer mat_a")
+	w := httptest.NewRecorder()
+	d.giteeRepairPRHandler(c)(w, req)
+	if w.Code != 200 || len(calls) != 2 {
+		t.Fatal(w.Code, w.Body.String(), len(calls))
+	}
+	if <-calls != "Bearer mat_a /api/issues/"+issue+"/syndra-gitee-pr verify-direct" || <-calls != "Bearer runtime-fixture /api/daemon/tasks/task-a/syndra-direct-receipt record-direct" {
+		t.Fatal("wrong receipt authority")
+	}
+}
+
 func TestGiteeRepairUsesClaimedAgentIdentity(t *testing.T) {
 	const issue = "00000000-0000-4000-8000-000000000001"
 	const code = "0123456789ab"

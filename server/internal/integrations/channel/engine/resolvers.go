@@ -457,9 +457,6 @@ type TypingNotifier interface {
 // commands from this channel (Feishu: "lark_chat").
 type ResolverSet struct {
 	ResolveIssueReply func(context.Context, ResolvedInstallation, ResolvedIdentity, channel.InboundMessage) (root, issue string, err error)
-	// VerifiedCommand receives only a bound member who may invoke this bot.
-	// Empty reply leaves ordinary chat and the built-in commands unchanged.
-	VerifiedCommand func(context.Context, ResolvedInstallation, ResolvedIdentity, channel.InboundMessage) (string, error)
 	Installation    InstallationResolver
 	Identity        IdentityResolver
 	Dedup           Deduper

@@ -58,7 +58,7 @@ func (d *Daemon) giteeRepairPRHandler(provider http.Client) http.HandlerFunc {
 			Key        string `json:"issue_key"`
 			Code       string `json:"review_code"`
 		}
-		if (p.Operation != "ensure" && p.Operation != "authorize") || p.ReviewCode == "" {
+		if (p.Operation != "ensure" && p.Operation != "authorize" && p.Operation != "check-direct" && p.Operation != "verify-direct") || p.ReviewCode == "" {
 			http.Error(w, "use a reviewed PR request, not a promotion or merge", 403)
 			return
 		}
@@ -80,6 +80,17 @@ func (d *Daemon) giteeRepairPRHandler(provider http.Client) http.HandlerFunc {
 		if err != nil {
 			http.Error(w, err.Error(), 502)
 			return
+		}
+		if p.Operation == "verify-direct" {
+			p.Operation = "record-direct"
+			var saved struct {
+				Authorized bool
+				Code       string `json:"review_code"`
+			}
+			if err := d.client.postJSON(ctx, "/api/daemon/tasks/"+task.TaskID+"/syndra-direct-receipt", p, &saved); err != nil || !saved.Authorized || saved.Code != p.ReviewCode {
+				http.Error(w, "remote merge verified but its receipt could not be saved; do not push again", 409)
+				return
+			}
 		}
 		if p.Operation == "ensure" {
 			p.Operation = "record-pr"

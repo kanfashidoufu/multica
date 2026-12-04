@@ -84,11 +84,11 @@ The `qtb-fe` Bug expert silently links a private sender to an existing member wh
 
 When an automatic repair actually starts, the expert posts a short update in the Bug’s Feishu topic. An assignment or a queued run alone does not trigger it.
 
-Even outside the automatic pilot, the current assignee can describe what needs fixing in the Bug topic. No command is required. In a separate DM, make clear which Bug you mean. Asking for a status update does not start a repair. Both modes keep the fix on a task branch and run QTB Code Review before any PR. Reply `按评审修`, `我的改法：…`, or `暂不改` to handle findings. Only an explicit target such as `提 PR 到 release` requests a Gitee PR. If findings remain, explicitly accept the risk first. The expert never merges the PR or pushes to `test`.
+The current owner can request a repair even outside the automatic pilot. After review, explain which findings to address, hold the change, request a PR to a named branch or explicitly choose direct integration into the confirmed version branch or test. A PR does not merge code; outstanding risks need explicit acceptance. Asking for progress changes nothing.
 
 Administrators can set `GITEE_TOKEN` in the Bug expert’s agent settings. After updating the shared runtime daemon, newly claimed repair runs use it for authorized PRs. Never send the token in chat.
 
-The expert bot sends progress and blocker notifications alongside the existing workspace notifications. In a private chat, tell the Bug repair expert which branch you want in your own words. It checks your pending Bugs and asks if the choice is ambiguous. The shortcut `确认分支 <issue-key> [repo] <branch>` also accepts a linked issue label and an unambiguous short repo name. Confirmation resumes the original Bug. Plain replies and short branch confirmations arrive as text messages. Replies with Markdown retain their formatting, including links, lists and inline code.
+Progress and blocker notifications stay in the original Bug topic alongside normal workspace notifications. The replies above are examples, not commands: describe your branch choice, review instructions, PR or direct delivery in your own words. The expert asks if more than one interpretation fits. Short receipts use text; reports keep their Markdown.
 
 Proactive Bug notifications from the expert also preserve Markdown in repair reports, including reports sent as mentions. Short acknowledgments stay in a text bubble.
 

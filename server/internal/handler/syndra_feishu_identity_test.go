@@ -139,10 +139,6 @@ func TestSyndraFirstFeishuReply(t *testing.T) {
 	if e != nil || m.IssueTopicKey != "QTB-2206" {
 		t.Fatal("original topic not recovered", m.IssueTopicKey, e)
 	}
-	reply, e := testHandler.SyndraFeishuCommand(ctx, inst, identity, m)
-	if e != nil || reply != "" {
-		t.Fatal("repair intent must reach the expert", reply, e)
-	}
 	n := SyndraExpertNotifications{Handler: h}
 	if err := n.Send(ctx, notifications.NotificationMessage{WorkspaceID: ws, IssueID: bug, IssueIdentifier: "QTB-2206", RecipientUserID: testUserID, InboxItemID: uuid.NewString(), Body: "请选择开发分支"}); err != nil {
 		t.Fatal(err)

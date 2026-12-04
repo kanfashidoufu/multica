@@ -22,10 +22,10 @@ func TestSyndraFeishuBranchSkillHelper(t *testing.T) {
 		}
 		if r.Method == "POST" {
 			var v struct {
-				Issue, Repo, Branch, Fragment string
+				Issue, Repo, Branch, Snapshot string
 				Replace                       bool
 			}
-			if json.NewDecoder(r.Body).Decode(&v) != nil || v.Issue != "QTB-1974" || v.Repo != "example.org/team/repo" || v.Branch != "feature/v3_一二期" || v.Fragment != "一二期" || !v.Replace {
+			if json.NewDecoder(r.Body).Decode(&v) != nil || v.Issue != "QTB-1974" || v.Repo != "example.org/team/repo" || v.Branch != "feature/v3_一二期" || v.Snapshot != "turn-snapshot" || !v.Replace {
 				t.Error("wrong choice payload")
 			}
 		}
@@ -37,7 +37,7 @@ func TestSyndraFeishuBranchSkillHelper(t *testing.T) {
 	t.Setenv("MULTICA_TOKEN", "mat_test_fixture")
 	t.Setenv(agent.TaskEnvFileEnv, "")
 	t.Setenv("MULTICA_SERVER_URL", srv.URL)
-	for _, args := range [][]string{{"options"}, {"replace", "QTB-1974", "example.org/team/repo", "feature/v3_一二期", "一二期"}} {
+	for _, args := range [][]string{{"options"}, {"replace", "QTB-1974", "example.org/team/repo", "feature/v3_一二期", "turn-snapshot"}} {
 		c := exec.Command("bash", append([]string{script}, args...)...)
 		if out, err := c.CombinedOutput(); err != nil || string(out) != `{"ok":true}` {
 			t.Fatalf("helper: %s, %v", out, err)
@@ -71,6 +71,42 @@ func TestSyndraRepairHelper(t *testing.T) {
 		if out, err := exec.Command("bash", append([]string{script}, args...)...).CombinedOutput(); err != nil || string(out) != `{"ok":true}` {
 			t.Fatal(args, err, string(out))
 		}
+	}
+}
+
+func TestSyndraReviewChoiceHelper(t *testing.T) {
+	script := syndraSkillScript(t, "feishu-branch.sh")
+	calls := make(chan string, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/issues/syndra-feishu-review" || r.Header.Get("Authorization") != "Bearer mat_fixture" {
+			t.Error("wrong endpoint or identity")
+		}
+		if r.Method == "GET" && r.URL.Query().Get("issue") != "QTB-42" {
+			t.Error("missing scope")
+		}
+		if r.Method == "POST" {
+			var d struct {
+				Issue, Snapshot, Action, Target string
+				Risk                            bool `json:"accept_risk"`
+			}
+			if json.NewDecoder(r.Body).Decode(&d) != nil || d.Issue != "QTB-42" || d.Snapshot != "snapshot" || d.Action != "direct_merge" || d.Target != "@version" || !d.Risk {
+				t.Error("incorrect decision payload")
+			}
+		}
+		calls <- r.Method
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	t.Setenv(agent.TaskEnvFileEnv, "")
+	t.Setenv("MULTICA_TOKEN", "mat_fixture")
+	t.Setenv("MULTICA_SERVER_URL", srv.URL)
+	for _, args := range [][]string{{"reviews", "QTB-42"}, {"decide", "QTB-42", "snapshot", "direct_merge", "@version", "accept-risk"}} {
+		if out, err := exec.Command("bash", append([]string{script}, args...)...).CombinedOutput(); err != nil || string(out) != `{"ok":true}` {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	if len(calls) != 2 || <-calls != "GET" || <-calls != "POST" {
+		t.Fatal("wrong tool calls")
 	}
 }
 
@@ -138,7 +174,7 @@ func TestSyndraFeishuBranchHelperUsesOnlyActiveTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	pooled["MULTICA_TOKEN"] = "mat_stale_fixture"
-	run("mat_second_fixture", "choose", "QTB-1974", "example.org/repo", "feature/v3_一二期", "一二期")
+	run("mat_second_fixture", "choose", "QTB-1974", "example.org/repo", "feature/v3_一二期", "turn-snapshot")
 	if err := agent.ClearTaskEnvFile(overlay); err != nil {
 		t.Fatal(err)
 	}
@@ -464,6 +500,14 @@ printf '{"branch":"v3_整合","decision_comment_id":"branch-id","code_review":{"
 		t.Fatal("unauthorized git push")
 	}
 	t.Setenv("FIXTURE_ACTION", "request_pr")
+	if err := exec.Command(python, script, "direct", "QTB-1980", dir, "v3_整合", "bug/QTB-1980-fix", sha, "fix", body).Run(); err == nil || calls.Load() != 0 {
+		t.Fatal("a PR decision authorized direct delivery")
+	}
+	t.Setenv("FIXTURE_ACTION", "direct_merge")
+	if _, err := run(); err == nil || calls.Load() != 0 {
+		t.Fatal("a direct decision authorized a PR")
+	}
+	t.Setenv("FIXTURE_ACTION", "request_pr")
 	if b, err := run(); err != nil || strings.TrimSpace(string(b)) != "https://gitee.com/example/work/pulls/7" {
 		t.Fatalf("%v %s", err, b)
 	}
@@ -475,5 +519,15 @@ printf '{"branch":"v3_整合","decision_comment_id":"branch-id","code_review":{"
 	}
 	if data, _ := os.ReadFile(filepath.Join(dir, "pushes")); string(data) != "push\n" {
 		t.Fatal("inactive turn pushed a ref")
+	}
+}
+
+func TestSyndraDirectMergeLocalRemote(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 required")
+	}
+	if out, err := exec.Command(python, "testdata/syndra_direct_merge.py", syndraSkillScript(t, "gitee-pr.py")).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
 	}
 }

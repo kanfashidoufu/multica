@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -149,52 +147,10 @@ func (h *Handler) branchChatTurn(r *http.Request) (t branchChatTurn, err error) 
 }
 
 type branchChatOption struct {
-	Issue string `json:"issue"`
-	Title string `json:"title"`
+	Snapshot string `json:"snapshot,omitempty"`
+	Issue    string `json:"issue"`
+	Title    string `json:"title"`
 	externalissue.BranchOption
-}
-
-func branchChatScopeMatches(options []branchChatOption, truncated bool, prefix, repo, branch string, e externalissue.FeishuBranchEvidence) bool {
-	if !e.AllowsIssue(prefix, true) {
-		return false
-	}
-	namedIssue := e.AllowsIssue(prefix, false)
-	if truncated && !namedIssue {
-		return false
-	}
-	// Use words from the human or the preceding anchored offer, never a repo
-	// inferred by the model alone, to break a tie between two waiting bugs.
-	text := e.UserText
-	if e.PriorOffer != "" && !strings.Contains(text, branch) && !strings.Contains(branch, e.Fragment) {
-		text += " " + e.PriorOffer
-	}
-	mentions := func(name string) bool {
-		return regexp.MustCompile(`(^|[^A-Za-z0-9._/-])` + regexp.QuoteMeta(name) + `($|[^A-Za-z0-9._/-])`).MatchString(text)
-	}
-	namedFull, namedShort := false, false
-	for _, o := range options {
-		if namedIssue && o.Issue != e.IssueKey {
-			continue
-		}
-		namedFull = namedFull || mentions(o.Repo)
-		namedShort = namedShort || mentions(path.Base(o.Repo))
-	}
-	n := 0
-	target := false
-	for _, o := range options {
-		if namedIssue && o.Issue != e.IssueKey || namedFull && !mentions(o.Repo) || !namedFull && namedShort && !mentions(path.Base(o.Repo)) {
-			continue
-		}
-		possible := len(o.Candidates) == 0 || slices.Contains(o.Candidates, branch)
-		if !possible && e.Fragment != "" && strings.Contains(branch, e.Fragment) {
-			possible = slices.ContainsFunc(o.Candidates, func(ref string) bool { return strings.Contains(ref, e.Fragment) })
-		}
-		if possible {
-			n++
-			target = target || o.Issue == e.IssueKey && o.Repo == repo
-		}
-	}
-	return n == 1 && target
 }
 
 func (h *Handler) branchChatOptions(ctx context.Context, t branchChatTurn, specific string) ([]branchChatOption, bool, error) {
@@ -247,7 +203,7 @@ func (h *Handler) branchChatOptions(ctx context.Context, t branchChatTurn, speci
 		if err != nil {
 			return nil, false, err
 		}
-		opts, err := i.PendingBranchOptions(ctx, bug, t.user)
+		opts, err := i.FeishuBranchOptions(ctx, bug, t.user, specific != "")
 		if errors.Is(err, externalissue.ErrBranchInput) {
 			continue
 		}
@@ -255,7 +211,7 @@ func (h *Handler) branchChatOptions(ctx context.Context, t branchChatTurn, speci
 			return nil, false, err
 		}
 		for _, o := range opts {
-			out = append(out, branchChatOption{service.IssueIdentifier(t.ws.IssuePrefix, bug.Number), bug.Title, o})
+			out = append(out, branchChatOption{Issue: service.IssueIdentifier(t.ws.IssuePrefix, bug.Number), Title: bug.Title, BranchOption: o})
 		}
 	}
 	return out, truncated, nil
@@ -277,7 +233,11 @@ func (h *Handler) priorBranchOffer(ctx context.Context, t branchChatTurn, creds 
 		}
 		params.ChatID, params.ThreadID = lark.ChatID(source.ChatID), source.ThreadID
 	}
-	return h.recentFeishuOffer(ctx, creds, params, t.inst, current.MessageID, ms, "")
+	quote := current.ParentID
+	if quote == current.RootID {
+		quote = ""
+	}
+	return h.recentFeishuOffer(ctx, creds, params, t.inst, current.MessageID, ms, quote)
 }
 
 func (h *Handler) recentFeishuOffer(ctx context.Context, creds lark.InstallationCredentials, params lark.ListMessagesParams, bot lark.Installation, messageID string, ms int64, quoted string) string {
@@ -317,66 +277,71 @@ func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	filter := ""
-	if r.Method == http.MethodGet {
-		filter = r.URL.Query().Get("issue")
-	}
-	options, more, err := h.branchChatOptions(ctx, t, filter)
-	if err != nil {
-		branchError(w, err)
-		return
-	}
-	if r.Method == http.MethodGet {
-		writeJSON(w, 200, map[string]any{"options": options, "truncated": more})
-		return
-	}
 	var in struct {
-		Issue, Repo, Branch, Fragment string
+		Issue, Repo, Branch, Snapshot string
 		Replace                       bool
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in); err != nil || in.Fragment == "" || !externalissue.ValidBranch(in.Branch) {
-		writeError(w, 400, "需要明确的分支和本人这条消息中的选择依据")
-		return
+	in.Issue = r.URL.Query().Get("issue")
+	if r.Method != http.MethodGet {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in); err != nil || in.Snapshot == "" || !externalissue.ValidBranch(in.Branch) {
+			writeError(w, 400, "缺少本轮选择或有效分支")
+			return
+		}
 	}
-	num, err := strconv.ParseInt(strings.TrimPrefix(in.Issue, t.ws.IssuePrefix+"-"), 10, 32)
-	if topic := t.topicKey(); topic != "" && in.Issue != topic {
-		writeError(w, 409, "当前讨论属于 "+topic+"，请勿在这里确认其他任务")
-		return
-	}
-	if err != nil || num < 1 || service.IssueIdentifier(t.ws.IssuePrefix, int32(num)) != in.Issue {
-		writeError(w, 400, "无法确定原 Bug")
+	if topic := t.topicKey(); topic != "" && in.Issue != "" && in.Issue != topic {
+		writeError(w, 409, "当前讨论属于 "+topic)
 		return
 	}
 	m, creds, ok := h.currentExpertMessage(ctx, w, t)
 	if !ok {
 		return
 	}
-	text, ok := lark.OwnSelectionText(m.MessageType, m.Content)
-	if !ok || !strings.Contains(text, in.Fragment) {
-		writeError(w, 409, "这不是本人在本轮直接发出的选择；请先询问本人")
+	text := lark.RepairRequestText(m, t.inst.BotOpenID)
+	options, more, err := h.branchChatOptions(ctx, t, in.Issue)
+	if err != nil {
+		branchError(w, err)
 		return
 	}
-	e := &externalissue.FeishuBranchEvidence{UserText: text, IssueKey: in.Issue, Fragment: in.Fragment, SourceTaskID: t.delivery.TaskID}
-	if more {
-		// Independently inspect an explicitly named Bug outside the bounded
-		// discovery page. Keep more=true: never infer global uniqueness here.
-		options, _, err = h.branchChatOptions(ctx, t, in.Issue)
-		if err != nil {
-			branchError(w, err)
-			return
+	prior := h.priorBranchOffer(ctx, t, creds, m)
+	for i := range options {
+		o := &options[i]
+		o.Snapshot = expertSnapshot(t, m, text, "branch", o.Issue, o.Repo, o.Scope, strings.Join(o.Candidates, "\x00"), prior)
+	}
+	if r.Method == http.MethodGet {
+		writeJSON(w, 200, map[string]any{"text": text, "prior_offer": prior, "topic": t.topicKey(), "options": options, "truncated": more})
+		return
+	}
+	num, err := strconv.ParseInt(strings.TrimPrefix(in.Issue, t.ws.IssuePrefix+"-"), 10, 32)
+	if err != nil || num < 1 || service.IssueIdentifier(t.ws.IssuePrefix, int32(num)) != in.Issue || text == "" {
+		writeError(w, 409, "没有可核对的原单或本人消息")
+		return
+	}
+	e := &externalissue.FeishuBranchEvidence{UserText: text, IssueKey: in.Issue, SourceTaskID: t.delivery.TaskID}
+	if t.topicKey() == "" && !e.AllowsIssue(t.ws.IssuePrefix, true) {
+		writeError(w, 409, "消息与所选任务不一致")
+		return
+	}
+	for _, o := range options {
+		if o.Issue == in.Issue && o.Repo == in.Repo && o.Snapshot == in.Snapshot {
+			e.Scope = o.Scope
+			break
 		}
 	}
-	// An implicit issue must be the only matching choice, or be anchored to
-	// the bot's actual preceding offer. Do not pick the most recent Bug.
-	if !branchChatScopeMatches(options, more, t.ws.IssuePrefix, in.Repo, in.Branch, *e) || !strings.Contains(in.Branch, in.Fragment) {
-		e.PriorOffer = h.priorBranchOffer(ctx, t, creds, m)
+	if e.Scope == "" {
+		// A successful first write can consume the wait before the caller gets
+		// its response. Only replay this exact turn's already-written receipt.
+		bug, err := h.Queries.GetIssueByNumber(ctx, db.GetIssueByNumberParams{WorkspaceID: t.ws.ID, Number: int32(num)})
+		if err == nil {
+			c, err := h.Queries.GetCommentInWorkspace(ctx, db.GetCommentInWorkspaceParams{WorkspaceID: t.ws.ID, ID: feishuBranchCommentID(t.inst.ID, m.MessageID)})
+			if err == nil && c.IssueID == bug.ID && c.AuthorType == "member" && c.AuthorID == t.user && c.SourceTaskID == t.delivery.TaskID && !c.DeletedAt.Valid && c.Content == branchComment(in.Replace, in.Repo+" "+in.Branch) {
+				writeJSON(w, 200, map[string]any{"confirmed": true, "reply": "这条分支选择已经记录。"})
+				return
+			}
+		}
+		writeError(w, 409, "候选或本轮消息已更新，请重新读取")
+		return
 	}
-	e.AmbiguousScope = !branchChatScopeMatches(options, more, t.ws.IssuePrefix, in.Repo, in.Branch, *e)
-	verb := "确认分支"
-	if in.Replace {
-		verb = "更换分支"
-	}
-	reply, err := h.recordFeishuBranch(ctx, engine.ResolvedInstallation{ID: t.inst.ID, WorkspaceID: t.ws.ID, AgentID: t.inst.AgentID, Active: true}, t.user, m.MessageID, t.ws, int32(num), verb, strings.TrimSpace(in.Repo+" "+in.Branch), e)
+	reply, err := h.recordFeishuBranch(ctx, engine.ResolvedInstallation{ID: t.inst.ID, WorkspaceID: t.ws.ID, AgentID: t.inst.AgentID, Active: true}, t.user, m.MessageID, t.ws, int32(num), in.Replace, in.Repo, in.Branch, e)
 	if err != nil {
 		if errors.Is(err, errBranchChat) {
 			writeError(w, 409, "对话已更新，请根据最新的本人消息重新判断")

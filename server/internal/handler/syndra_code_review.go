@@ -77,9 +77,9 @@ func (h *Handler) registerBugCodeReview(ctx context.Context, bug db.Issue, scope
 			return none, err
 		}
 	}
-	next := "没有待改项。需要提 PR 时告诉我目标，比如“提 PR 到 test”。"
-	if findings || verdict != "APPROVE" {
-		next = "你可以回复“按评审修”“我的改法：……”或“暂不改”。如果决定保留这些风险，只提 PR，可以说“接受风险，提 PR 到 release”（换成实际目标）。没有你的决定，不会修改或提 PR。"
+	next := "没有待改项。你想先留着、让我提个 PR，还是直接合到版本分支或 test？告诉我目标就行。"
+	if findings || verdict == "REQUEST CHANGES" {
+		next = "这些意见你希望怎么处理？可以告诉我改哪几项、哪些先留着。如果决定带着风险交付，请说明是否接受，以及要提 PR 还是直接合入哪条分支。"
 	}
 	body := fmt.Sprintf("**代码评审：%s**\n%s · 提交 %s\n\n%s\n\n%s\n评审编号：%s", verdict, scope.Repo, in.SHA[:12], in.Summary, next, r.Code)
 	// A platform receipt is visible in the issue timeline without the normal

@@ -23,16 +23,18 @@ const (
 )
 
 type GiteePRRequest struct {
-	Issue      string `json:"issue"`
-	Operation  string `json:"operation"`
-	Repo       string `json:"repo"`
-	Base       string `json:"base"`
-	Head       string `json:"head"`
-	SHA        string `json:"sha"`
-	Title      string `json:"title"`
-	Body       string `json:"body"`
-	Number     int    `json:"number"`
-	ReviewCode string `json:"review_code,omitempty"`
+	Issue        string `json:"issue"`
+	Operation    string `json:"operation"`
+	Repo         string `json:"repo"`
+	Base         string `json:"base"`
+	Head         string `json:"head"`
+	SHA          string `json:"sha"`
+	Title        string `json:"title"`
+	Body         string `json:"body"`
+	Number       int    `json:"number"`
+	ReviewCode   string `json:"review_code,omitempty"`
+	TargetBefore string `json:"target_before,omitempty"`
+	Integrated   string `json:"integrated,omitempty"`
 }
 
 var giteeRepo = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
@@ -47,6 +49,8 @@ func (p GiteePRRequest) Valid(key string) bool {
 		return false
 	}
 	switch p.Operation {
+	case "check-direct", "verify-direct", "record-direct":
+		return p.ReviewCode != "" && p.Base != p.Head && IsTaskBranch(p.Head, key) && fullSHA.MatchString(p.TargetBefore) && fullSHA.MatchString(p.Integrated)
 	case "record-pr":
 		return p.Number > 0 && p.Base != p.Head && IsTaskBranch(p.Head, key)
 	case "ensure", "authorize":
@@ -163,7 +167,40 @@ func RunOnHost(ctx context.Context, client http.Client, p GiteePRRequest, key, a
 
 func operate(p GiteePRRequest, call func(string, string, any, any) error) (GiteePRResult, error) {
 	var out GiteePRResult
-	if p.Operation == "authorize" || p.Operation == "record-pr" {
+	if p.Operation == "check-direct" || p.Operation == "verify-direct" {
+		var b struct {
+			Name      string
+			Protected *bool
+			Commit    struct{ SHA string }
+		}
+		if err := call("GET", "/branches/"+url.PathEscape(p.Base), nil, &b); err != nil {
+			return out, err
+		}
+		if b.Name != p.Base || p.Operation == "check-direct" && (b.Protected == nil || *b.Protected) {
+			return out, errors.New("target branch is protected or its policy is unknown; direct merge refused")
+		}
+		expect := p.TargetBefore
+		if p.Operation == "verify-direct" {
+			expect = p.Integrated
+		}
+		if b.Commit.SHA != expect {
+			return out, errors.New("target tip changed; verify the remote branch before retrying")
+		}
+		if p.Operation == "verify-direct" && p.Integrated != p.SHA {
+			var c struct {
+				SHA     string
+				Parents []struct{ SHA string }
+			}
+			if err := call("GET", "/commits/"+p.Integrated, nil, &c); err != nil {
+				return out, err
+			}
+			if c.SHA != p.Integrated || len(c.Parents) != 2 || c.Parents[0].SHA != p.TargetBefore || c.Parents[1].SHA != p.SHA {
+				return out, errors.New("remote merge does not contain the reviewed commit and expected target as its parents")
+			}
+		}
+		return GiteePRResult{State: p.Operation, HeadSHA: p.SHA, MergeSHA: p.Integrated}, nil
+	}
+	if p.Operation == "authorize" || p.Operation == "record-pr" || p.Operation == "record-direct" {
 		return out, errors.New("authorization does not call Gitee")
 	}
 	var pr giteePull

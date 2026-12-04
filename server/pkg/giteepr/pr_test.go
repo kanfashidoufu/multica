@@ -100,3 +100,43 @@ func TestGiteeRetiredPromotionOperations(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewedDirectMergeProviderEvidence(t *testing.T) {
+	p := GiteePRRequest{Issue: "QTB-2230", Repo: "example/work", Base: "test", Head: "fix/QTB-2230", ReviewCode: "0123456789ab", SHA: strings.Repeat("a", 40), TargetBefore: strings.Repeat("b", 40), Integrated: strings.Repeat("c", 40)}
+	for _, tc := range []struct {
+		name, op, protection, tip, second string
+		ok                                bool
+	}{
+		{"allowed", "check-direct", "false", p.TargetBefore, "", true},
+		{"protected", "check-direct", "true", p.TargetBefore, "", false},
+		{"unknown policy", "check-direct", "null", p.TargetBefore, "", false},
+		{"concurrent move", "check-direct", "false", p.Integrated, "", false},
+		{"observed merge", "verify-direct", "false", p.Integrated, p.SHA, true},
+		{"protected after completed push", "verify-direct", "true", p.Integrated, p.SHA, true},
+		{"wrong candidate", "verify-direct", "false", p.Integrated, p.TargetBefore, false},
+		{"not published", "verify-direct", "false", p.TargetBefore, p.SHA, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p.Operation = tc.op
+			c := http.Client{Transport: giteeTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method != "GET" || r.URL.Host != "gitee.com" {
+					t.Fatal("unexpected provider mutation")
+				}
+				var msg string
+				switch r.URL.Path {
+				case "/api/v5/repos/example/work/branches/test":
+					msg = `{"name":"test","protected":` + tc.protection + `,"commit":{"sha":"` + tc.tip + `"}}`
+				case "/api/v5/repos/example/work/commits/" + p.Integrated:
+					msg = `{"sha":"` + p.Integrated + `","parents":[{"sha":"` + p.TargetBefore + `"},{"sha":"` + tc.second + `"}]}`
+				default:
+					t.Fatal(r.URL.Path)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(msg)), Header: make(http.Header)}, nil
+			})}
+			v, err := GiteePR(t.Context(), c, "fixture", p, p.Issue)
+			if (err == nil) != tc.ok || tc.ok && (v.MergeSHA != p.Integrated || v.HeadSHA != p.SHA || v.State != p.Operation) {
+				t.Fatal(v, err)
+			}
+		})
+	}
+}

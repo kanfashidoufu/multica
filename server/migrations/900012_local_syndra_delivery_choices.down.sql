@@ -1,0 +1,11 @@
+-- Only replace the platform-generated instructions, never a user's own description.
+WITH wording(old_text,new_text) AS (VALUES ('使用 multica-fixing-syndra-bugs。在独立 SSH worktree 的本单分支修复和验证，先通过 qtb-tech-design 调用 qtb-local-code-review 独立评审该提交。发现问题先在原飞书话题等当前负责人决定；按本人意见改后重新评审。由负责人选择交付方式：指定目标可提 PR；明确要求直合才可把本次已评审提交直接合入已确认的版本分支或 test。未选择时不发布。','使用 multica-fixing-syndra-bugs。在独立 SSH worktree 的本单分支修复和验证，先通过 qtb-tech-design 调用 qtb-local-code-review 独立评审该提交。发现问题先在原飞书话题等当前负责人决定；按本人意见改后重新评审。只有本人明确指定目标分支才允许用 Gitee API 创建 PR，不推共享分支，不自动合并（包括 test）。'))
+UPDATE issue i SET description=left(i.description,length(i.description)-length(v.old_text))||v.new_text
+FROM workspace w, wording v WHERE i.workspace_id=w.id AND w.slug='qtb-fe' AND i.origin_type='external_issue'
+  AND i.metadata->>'external_source'='syndra' AND i.status NOT IN ('done','cancelled')
+  AND (right(i.description,length(v.old_text)+length('本人委托修复：'))='本人委托修复：'||v.old_text OR right(i.description,length(v.old_text)+length('自动化验收：'))='自动化验收：'||v.old_text);
+
+UPDATE agent a SET instructions=replace(a.instructions,'飞书接单：结合当前负责人的原话和上下文判断是否委托处理，可通过 multica-fixing-syndra-bugs 的 references/feishu-choices.md 在原 Bug 开工，不要求固定口令。Syndra Bug 交付规则（自动修复、本人委托均适用）：先用 qtb-tech-design 的 qtb-local-code-review 对本单提交做评审；有意见等当前负责人决定。在飞书按本人原话和上下文判断分支、评审修改和交付意图，用 skill 的会话工具记录决定，不要求口令或编号。负责人选择 PR 就只建 PR；明确选择直合才交付到已确认的版本分支或 test，不自动交付第二个分支。','飞书接单：结合当前负责人的原话和上下文判断是否委托处理，可通过 multica-fixing-syndra-bugs 的 references/feishu-choices.md 在原 Bug 开工，不要求固定口令。Syndra Bug 交付规则（自动修复、本人委托均适用）：先用 qtb-tech-design 的 qtb-local-code-review 对本单提交做评审；有意见等当前负责人决定。只有本人指定目标分支后才经 Gitee 创建 PR，不能自动推版本分支或合并到 test。'), updated_at=now()
+FROM workspace w WHERE a.workspace_id=w.id AND w.slug='qtb-fe' AND a.name='bug修复专家' AND a.kind='user'
+  AND a.archived_at IS NULL AND a.permission_mode='public_to' AND strpos(a.instructions,'飞书接单：结合当前负责人的原话和上下文判断是否委托处理，可通过 multica-fixing-syndra-bugs 的 references/feishu-choices.md 在原 Bug 开工，不要求固定口令。Syndra Bug 交付规则（自动修复、本人委托均适用）：先用 qtb-tech-design 的 qtb-local-code-review 对本单提交做评审；有意见等当前负责人决定。在飞书按本人原话和上下文判断分支、评审修改和交付意图，用 skill 的会话工具记录决定，不要求口令或编号。负责人选择 PR 就只建 PR；明确选择直合才交付到已确认的版本分支或 test，不自动交付第二个分支。')>0
+  AND EXISTS (SELECT 1 FROM agent_invocation_target t WHERE t.agent_id=a.id AND t.target_type='workspace' AND t.target_id=w.id);

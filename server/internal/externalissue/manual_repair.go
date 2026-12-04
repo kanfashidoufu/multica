@@ -47,7 +47,7 @@ type RepairChatRequest struct {
 
 // All callers are bound Feishu messages. A topic identifies the issue, not the actor.
 func (i *Importer) DelegateManualRepair(ctx context.Context, original db.Issue, expert, user pgtype.UUID, reviewReply *ReviewReply, request *RepairChatRequest) (db.Issue, string, error) {
-	if (reviewReply == nil) == (request == nil) || request != nil && (request.CheckTurn == nil || !request.TaskID.Valid || strings.TrimSpace(request.Text) == "") {
+	if request == nil || request.CheckTurn == nil || !request.TaskID.Valid || strings.TrimSpace(request.Text) == "" {
 		return original, "", ErrBranchInput
 	}
 	target := original

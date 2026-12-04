@@ -8,6 +8,21 @@ import (
 	"time"
 )
 
+func TestLookupTopicPeer(t *testing.T) {
+	fake := newLarkFake(t)
+	fake.stubToken("tok", 7200)
+	fake.mux.HandleFunc("/open-apis/contact/v3/users/ou_bound", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Query().Get("user_id_type") != "open_id" {
+			t.Error("wrong identity namespace")
+		}
+		writeJSON(w, map[string]any{"code": 0, "data": map[string]any{"user": TopicPeer{OpenID: "ou_bound", UserID: "staff", UnionID: "on_shared"}}})
+	})
+	out, err := newTestClient(fake, time.Now).LookupTopicPeer(t.Context(), testCreds(), "ou_bound")
+	if err != nil || out != (TopicPeer{OpenID: "ou_bound", UserID: "staff", UnionID: "on_shared"}) {
+		t.Fatal(out, err)
+	}
+}
+
 // TestHTTPClient_BatchGetUsers exercises the contact name-resolution
 // path: the request carries user_id_type=open_id and a user_ids list, and
 // the response items[] are folded into an open_id -> name map (entries

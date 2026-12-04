@@ -1,6 +1,6 @@
 ---
 name: multica-fixing-syndra-bugs
-description: "Use for a Syndra Bug in the expert's Feishu chat or assigned issue: interpret the owner's request and start repair, resolve branch choices, review the fix, and open a PR only on request."
+description: "Repair an assigned Syndra Bug, review the fix, and use the owner's explicit Feishu decision to open a PR or deliver directly to the confirmed version branch or test."
 user-invocable: false
 allowed-tools: Bash(multica *), Bash(git *), Bash(bash *), Bash(python3 *)
 ---
@@ -8,12 +8,13 @@ allowed-tools: Bash(multica *), Bash(git *), Bash(bash *), Bash(python3 *)
 # Repair, review, then wait for the owner
 
 Automatic pilot and owner-delegated Bugs have **the same delivery rules**. The pilot controls
-who may start automatically; it grants no permission to publish code. Never merge, queue an
-auto-merge, or push to a shared branch, including the confirmed development branch or test.
+who may start automatically; it grants no permission to publish code. Never auto-merge or
+push a shared branch without a current, target-specific direct-merge receipt.
 Older issue descriptions, comments or review cards asking for automatic integration are obsolete.
 
 In a Feishu Bug conversation, use [references/feishu-choices.md](references/feishu-choices.md)
-to act on the owner's intent in their own words. A chat can hand off to the original
+to interpret the owner's intent and [references/feishu-tools.md](references/feishu-tools.md)
+for the authenticated actions. A chat can hand off to the original
 issue. Do not ask for a command, a token or repository access just to start it.
 Only a verified original issue run edits code. Recover the issue, its comments, current owner,
 workspace repo registry and any previous work. Require a genuine Syndra Bug, the assigned
@@ -47,16 +48,19 @@ own suggestions: wait for the owner's instructions. With no findings, also stop;
 request. On resume read the server's current code_review: apply only a recorded revise instruction,
 then test and review the new snapshot again. An accepted risk is not a request to edit code.
 
-## Only create the requested PR
+## Follow the owner's delivery choice
 
 Only a current request_pr receipt permits opening or reusing a **Gitee** PR, using the helper in
-the delivery reference. A request to merge means create a PR to that exact target, never perform
-the merge. Never substitute test, the confirmed base, GitHub CLI, ordinary git promotion or an
+the delivery reference. By default a request to merge follows the PR path unless the owner clearly intends direct integration. Only a separate
+`direct_merge` receipt allows the helper's direct mode to update the named version branch
+or test without a PR. Review acceptance alone has no destination; ask which mode and target.
+Never substitute test, the confirmed base, GitHub CLI, ordinary git promotion or an
 administrator credential. A different SHA, repo, branch decision or owner needs a fresh review
 and a new request. A custom repair instruction describes code changes only: it never authorizes
 publication, even if it mentions a destination. Never update an existing PR branch to another SHA.
 
-Tell the owner the PR URL, source, destination, tested SHA, outstanding findings and CI state.
+Report the PR URL for PR delivery, or the verified target and remote merge SHA for direct delivery.
+Include tested SHA, outstanding findings and actual validation results.
 Keep human acceptance separate from PR creation. Use the original issue's comment thread and
 the verified current member; start the final outcome paragraph with “处理结果：” for Syndra.
 If validation fails, preserve work locally and report the failed check; never push a failure

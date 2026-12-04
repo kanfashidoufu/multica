@@ -260,7 +260,7 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 		}
 		result["wakeup_id"] = existing
 		if inline {
-			if err := i.NotifyBranchWait(ctx, bug, scope, parseUUID(existing), command, in.Candidates); err != nil {
+			if err := i.NotifyBranchWait(ctx, bug, scope, parseUUID(existing), service.IssueIdentifier(ws.IssuePrefix, bug.Number), branch != "", in.Candidates); err != nil {
 				branchError(w, err)
 				return
 			}

@@ -33,5 +33,10 @@ AND review->>'code'=sqlc.arg(code)::text AND review->>'action'='request_pr' AND 
 UPDATE local_syndra_code_review SET installation_id=$5,message_id=$6 WHERE workspace_id=$1 AND issue_id=$2 AND repo=$3 AND member_id=$4
 AND review->>'code'=sqlc.arg(code)::text;
 
+-- name: FinishBugReviewMerge :execrows
+UPDATE local_syndra_code_review SET review=review || jsonb_build_object('action','merged'::text,'merge_sha',sqlc.arg(merge_sha)::text)
+WHERE workspace_id=$1 AND issue_id=$2 AND repo=$3 AND member_id=$4 AND agent_id=$5
+AND review->>'code'=sqlc.arg(code)::text AND review->>'action'='direct_merge' AND review->>'target'=sqlc.arg(target)::text;
+
 -- name: QuotedBugCodeReview :one
 SELECT (review->>'code')::text AS code FROM local_syndra_code_review WHERE workspace_id=$1 AND issue_id=$2 AND member_id=$3 AND agent_id=$4 AND installation_id=$5 AND message_id=$6;

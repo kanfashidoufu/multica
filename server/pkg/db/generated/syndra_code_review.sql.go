@@ -25,6 +25,40 @@ func (q *Queries) ClearBugCodeReviews(ctx context.Context, arg ClearBugCodeRevie
 	return err
 }
 
+const finishBugReviewMerge = `-- name: FinishBugReviewMerge :execrows
+UPDATE local_syndra_code_review SET review=review || jsonb_build_object('action','merged'::text,'merge_sha',$6::text)
+WHERE workspace_id=$1 AND issue_id=$2 AND repo=$3 AND member_id=$4 AND agent_id=$5
+AND review->>'code'=$7::text AND review->>'action'='direct_merge' AND review->>'target'=$8::text
+`
+
+type FinishBugReviewMergeParams struct {
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	IssueID     pgtype.UUID `json:"issue_id"`
+	Repo        string      `json:"repo"`
+	MemberID    pgtype.UUID `json:"member_id"`
+	AgentID     pgtype.UUID `json:"agent_id"`
+	MergeSha    string      `json:"merge_sha"`
+	Code        string      `json:"code"`
+	Target      string      `json:"target"`
+}
+
+func (q *Queries) FinishBugReviewMerge(ctx context.Context, arg FinishBugReviewMergeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, finishBugReviewMerge,
+		arg.WorkspaceID,
+		arg.IssueID,
+		arg.Repo,
+		arg.MemberID,
+		arg.AgentID,
+		arg.MergeSha,
+		arg.Code,
+		arg.Target,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const finishBugReviewPR = `-- name: FinishBugReviewPR :execrows
 UPDATE local_syndra_code_review SET review=review || jsonb_build_object('action','opened'::text,'pr_url',$6::text)
 WHERE workspace_id=$1 AND issue_id=$2 AND repo=$3 AND member_id=$4 AND agent_id=$5

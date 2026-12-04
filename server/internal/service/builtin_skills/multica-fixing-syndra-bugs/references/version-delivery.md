@@ -26,7 +26,8 @@
    `python3 <skill-dir>/scripts/register-review.py restore ISSUE CHECKOUT TASK_BRANCH SHA BASE_SHA`.
    Never reset an existing branch to restore a bundle. If the original host or prerequisite
    commit is unavailable, report that limitation; do not publish a reconstructed unreviewed SHA.
-   After an opened receipt, report its pr_url. Do not re-open it on an unrelated wake.
+   After an opened receipt, report its pr_url; after a merged receipt report its target and merge_sha.
+   Do not repeat delivery on an unrelated wake.
 3. On the next issue run query `multica issue syndra-branch ISSUE --repo ORIGIN`. Review data is
    per repo; read action and instruction verbatim. For revise, implement what the owner requested
    on the task branch, test and repeat step 1. Old findings and PR permission do not carry over.
@@ -46,3 +47,17 @@
    changes and say what's missing. For historical read-only containment checks only, the existing
    scripts/verify-version-delivery.sh and scripts/verify-test-promotion.sh can verify commits;
    they do not authorize or perform delivery.
+
+5. Only for `direct_merge`: restore the same reviewed candidate if needed and run
+   `python3 <skill-dir>/scripts/gitee-pr.py direct ISSUE CHECKOUT TARGET TASK_BRANCH REVIEWED_SHA TITLE BODY_FILE`.
+   This does not create a PR. It compares the reviewed diff, checks that Gitee reports an
+   unprotected target, and updates only that ref if its observed tip hasn't changed.
+   A clean merge can retain other Bugs already on the target. On conflict, changed diff,
+   protection or missing remote proof, stop and tell the owner; never force an overwrite,
+   switch to PR without asking, or silently deliver to a second branch. Report the verified
+   remote commit, not just a successful local merge. Local tests and review still apply;
+   absence of a CI pipeline is not a separate delivery blocker or evidence of a passing CI.
+   If the push succeeded but recording timed out, check the server receipt and remote
+   containment first. Report remote delivery and pending recording separately. With the
+   same receipt, the helper can verify an already-delivered tip without another push.
+   If the target moved again and the integration cannot be identified, stop for reconciliation.

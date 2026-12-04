@@ -32,6 +32,7 @@ func TestHTTPClient_GetMessageSingle(t *testing.T) {
 				"items": []any{
 					map[string]any{
 						"message_id":  "om_parent",
+						"chat_id":     "oc_peer",
 						"msg_type":    "text",
 						"create_time": "1000",
 						"sender":      map[string]any{"id": "ou_a", "id_type": "open_id", "sender_type": "user"},
@@ -52,7 +53,7 @@ func TestHTTPClient_GetMessageSingle(t *testing.T) {
 		t.Fatalf("items = %d, want 1", len(items))
 	}
 	m := items[0]
-	if m.MessageID != "om_parent" || m.MessageType != "text" || m.Content != `{"text":"hi"}` {
+	if m.MessageID != "om_parent" || m.ChatID != "oc_peer" || m.MessageType != "text" || m.Content != `{"text":"hi"}` {
 		t.Errorf("normalized = %+v", m)
 	}
 	if m.SenderID != "ou_a" || m.SenderType != "user" {

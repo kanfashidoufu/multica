@@ -747,7 +747,6 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				feishuResolvers := lark.NewFeishuResolverSet(
 					cs, feishuSession, auditLogger, resolverReplier, typingIndicator, mediaResolver,
 				)
-				feishuResolvers.VerifiedCommand = h.SyndraFeishuCommand
 				feishuResolvers.Identity = handler.SyndraFeishuIdentity{Handler: h, Next: feishuResolvers.Identity}
 				feishuResolvers.ResolveIssueReply = h.SyndraFeishuIssueReply
 				channelRouter.Register(channel.TypeFeishu, feishuResolvers)
@@ -1834,6 +1833,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Post("/tasks/{taskId}/environments", h.ReportTaskEnvironments)
 		r.Post("/tasks/{taskId}/environment-configs", h.ReportTaskEnvironmentConfigs)
 		r.Post("/tasks/{taskId}/context-receipt", h.ReportTaskContextReceipt)
+		r.Post("/tasks/{taskId}/syndra-direct-receipt", h.RecordSyndraDirectMerge)
 		r.Post("/tasks/{taskId}/rate-limits", h.ReportTaskRateLimits)
 		r.Post("/tasks/{taskId}/messages", h.ReportTaskMessages)
 		r.Get("/tasks/{taskId}/messages", h.ListTaskMessages)
@@ -2299,6 +2299,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				r.Post("/syndra-feishu-branches", h.SyndraFeishuConversation)
 				r.Get("/syndra-feishu-repair", h.SyndraFeishuRepair)
 				r.Post("/syndra-feishu-repair", h.SyndraFeishuRepair)
+				r.Get("/syndra-feishu-review", h.SyndraFeishuReview)
+				r.Post("/syndra-feishu-review", h.SyndraFeishuReview)
 				r.Post("/table/groups", h.ListIssueTableGroups)
 				r.Post("/table/rows", h.ListIssueTableRows)
 				r.Post("/table/facets", h.ListIssueTableFacets)

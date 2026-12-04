@@ -29,7 +29,7 @@ func branchRepoMatches(selector, repo string) bool {
 	return selector == "" || selector == repo || selector == path.Base(repo)
 }
 
-func (i *Importer) NotifyBranchWait(ctx context.Context, bug db.Issue, scope BranchScope, wakeID pgtype.UUID, command string, candidates []string) error {
+func (i *Importer) NotifyBranchWait(ctx context.Context, bug db.Issue, scope BranchScope, wakeID pgtype.UUID, issueKey string, replace bool, candidates []string) error {
 	// A repeated resolve must not re-prompt; the wakeup and the inbox item
 	// have the same lifetime key even if the first delivery attempt failed.
 	_, err := i.Queries.GetInboxItemInWorkspace(ctx, db.GetInboxItemInWorkspaceParams{WorkspaceID: bug.WorkspaceID, ID: wakeID})
@@ -52,18 +52,13 @@ func (i *Importer) NotifyBranchWait(ctx context.Context, bug db.Issue, scope Bra
 		return err
 	}
 	verb := "默认"
-	if strings.HasPrefix(command, "更换分支 ") {
+	if replace {
 		verb = "更换默认"
 	}
-	body := fmt.Sprintf("我在 %s 等你选修复分支。私聊「黑默丁格·Bug 修复专家」说用哪条就好，也可以在原 Bug 评论「%s %s 分支名」。", scope.Repo, verb, scope.Repo)
+	body := fmt.Sprintf("%s 需要确认 %s 的修复分支。直接告诉我用哪条就好，也可以在原 Bug 评论「%s %s 分支名」。", issueKey, scope.Repo, verb, scope.Repo)
 	if len(candidates) > 0 {
 		body += "\n候选：\n" + strings.Join(candidates, "\n")
 	}
-	// Also keep a complete, copyable shortcut for clients without a chat run.
-	if len(candidates) == 1 {
-		command = strings.Replace(command, "<分支名>", candidates[0], 1)
-	}
-	body += "\n快捷回复：" + command
 	item, err := i.Queries.CreateInboxItem(ctx, db.CreateInboxItemParams{ID: wakeID, WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, RecipientType: "member", RecipientID: memberID, Type: "agent_blocked", Severity: "action_required", Title: bug.Title, Body: util.StrToText(body), Details: []byte(`{"reason":"syndra_branch_confirmation"}`)})
 	if isUniqueViolation(err, "inbox_item_pkey") {
 		return nil
@@ -165,7 +160,8 @@ func (i *Importer) ApplyInlineBranchReply(ctx context.Context, bug db.Issue, c d
 			return db.Issue{}, false, err
 		}
 	}
-	ticket, changed, err := i.applyBranchChoice(ctx, bug, c, nil)
+	kind, repo, branch := inlineChoice(c.Content)
+	ticket, changed, err := i.applyBranchChoice(ctx, bug, c, kind, repo, branch, nil)
 	if errors.Is(err, errInlineNotAvailable) {
 		return db.Issue{}, false, nil
 	}
@@ -177,7 +173,14 @@ var errInlineNotAvailable = errors.New("inline branch confirmation unavailable")
 type BranchOption struct {
 	Repo       string   `json:"repo"`
 	Candidates []string `json:"candidates"`
+	Default    string   `json:"current_default,omitempty"`
+	Scope      string   `json:"-"`
 }
+
+func branchOptionScope(scope BranchScope, ticket db.Issue) string {
+	return fmt.Sprintf("%s:%s:%d", scope.Marker(), ticket.ID.String(), ticket.Revision)
+}
+
 type branchWait struct {
 	BranchOption
 	ticket  db.Issue
@@ -290,7 +293,14 @@ func (i *Importer) branchWaits(ctx context.Context, bug db.Issue, user pgtype.UU
 		}
 		k := s.Repo
 		if targets[k] == nil {
-			targets[k] = &branchWait{BranchOption: BranchOption{s.Repo, branchCandidates(ticket)}, ticket: ticket, scope: s}
+			targets[k] = &branchWait{BranchOption: BranchOption{Repo: s.Repo, Candidates: branchCandidates(ticket), Scope: branchOptionScope(s, ticket)}, ticket: ticket, scope: s}
+			if includeSatisfied && ticket.Status == "done" {
+				def, _, err := ConfirmedBranch(ctx, q, ticket, s)
+				if err != nil {
+					return nil, err
+				}
+				targets[k].Default = def
+			}
 		}
 		if w.Enabled {
 			targets[k].live = true
@@ -309,8 +319,8 @@ func (i *Importer) branchWaits(ctx context.Context, bug db.Issue, user pgtype.UU
 	return out, nil
 }
 
-func (i *Importer) PendingBranchOptions(ctx context.Context, bug db.Issue, user pgtype.UUID) ([]BranchOption, error) {
-	targets, err := i.branchWaits(ctx, bug, user, false)
+func (i *Importer) FeishuBranchOptions(ctx context.Context, bug db.Issue, user pgtype.UUID, includeSatisfied bool) ([]BranchOption, error) {
+	targets, err := i.branchWaits(ctx, bug, user, includeSatisfied)
 	if err != nil {
 		return nil, err
 	}
@@ -321,17 +331,23 @@ func (i *Importer) PendingBranchOptions(ctx context.Context, bug db.Issue, user 
 	return out, nil
 }
 
-func (i *Importer) ApplyFeishuBranchReply(ctx context.Context, bug db.Issue, c db.Comment, evidence *FeishuBranchEvidence) (db.Issue, bool, error) {
+func (i *Importer) ApplyFeishuBranchChoice(ctx context.Context, bug db.Issue, c db.Comment, replace bool, repo, branch string, evidence *FeishuBranchEvidence) (db.Issue, bool, error) {
 	if evidence == nil {
 		evidence = &FeishuBranchEvidence{}
 	}
-	return i.applyBranchChoice(ctx, bug, c, evidence)
+	if !ValidBranch(branch) || repo == "" {
+		return db.Issue{}, false, ErrBranchInput
+	}
+	kind := "默认"
+	if replace {
+		kind = "更换默认"
+	}
+	return i.applyBranchChoice(ctx, bug, c, kind, repo, branch, evidence)
 }
-func (i *Importer) applyBranchChoice(ctx context.Context, bug db.Issue, c db.Comment, evidence *FeishuBranchEvidence) (db.Issue, bool, error) {
+func (i *Importer) applyBranchChoice(ctx context.Context, bug db.Issue, c db.Comment, kind, repo, branch string, evidence *FeishuBranchEvidence) (db.Issue, bool, error) {
 	if c.AuthorType != "member" || c.IssueID != bug.ID || c.WorkspaceID != bug.WorkspaceID {
 		return db.Issue{}, false, ErrBranchInput
 	}
-	kind, repo, branch := inlineChoice(c.Content)
 	waits, err := i.branchWaits(ctx, bug, c.AuthorID, repo != "")
 	if err != nil {
 		return db.Issue{}, false, err
@@ -368,7 +384,7 @@ func (i *Importer) applyBranchChoice(ctx context.Context, bug db.Issue, c db.Com
 	}
 	if evidence != nil {
 		candidates := branchCandidates(locked)
-		if evidence.SourceTaskID.Valid && !evidence.supports(branch, candidates) || !evidence.SourceTaskID.Valid && len(candidates) > 0 && !slices.Contains(candidates, branch) {
+		if evidence.SourceTaskID.Valid && (evidence.Scope != branchOptionScope(targetScope, locked) || !evidence.supports(branch, candidates)) || !evidence.SourceTaskID.Valid && len(candidates) > 0 && !slices.Contains(candidates, branch) {
 			return db.Issue{}, false, fmt.Errorf("%w: 还不能把这条消息唯一对应到这个分支。请和本人核对具体候选，不要报告已确认。", ErrBranchInput)
 		}
 	}

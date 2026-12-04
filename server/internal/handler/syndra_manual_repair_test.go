@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/multica-ai/multica/server/internal/externalissue"
-	"github.com/multica-ai/multica/server/internal/integrations/channel"
 	"github.com/multica-ai/multica/server/internal/integrations/channel/engine"
 	"github.com/multica-ai/multica/server/internal/integrations/lark"
 	"github.com/multica-ai/multica/server/internal/notifications"
@@ -50,35 +49,68 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	api := &recordingBugBot{}
 	h := &Handler{DB: testPool, TxStarter: testPool, Queries: testHandler.Queries, IssueService: testHandler.IssueService, Bus: testHandler.Bus, TaskService: testHandler.TaskService, LarkInstallations: installs, LarkAPIClient: api}
 	inst := engine.ResolvedInstallation{WorkspaceID: parseUUID(ws), ID: bot.ID, AgentID: parseUUID(expert), Platform: bot, Active: true}
-	say := func(user, body string, quote ...string) string {
-		t.Helper()
-		text, _ := json.Marshal(map[string]string{"text": body})
-		raw, _ := json.Marshal(lark.InboundMessage{MessageType: "text", CommandBody: body, Content: string(text)})
-		m := channel.InboundMessage{MessageID: uuid.NewString(), Type: channel.MsgTypeText, Source: channel.Source{ChatType: channel.ChatTypeP2P, ChannelType: channel.TypeFeishu}, IssueTopicKey: "QTB-42", CommandText: body, Raw: raw}
-		if len(quote) > 0 {
-			m.ReplyTo = &channel.ReplyCtx{MessageID: quote[0]}
-		}
-		if len(quote) > 1 {
-			m.IssueTopicRoot = "om_root"
-			m.Source.ThreadID = "omt_fixture"
-			m.Source.SenderID = "ou_owner"
-			api.history = []lark.LarkMessage{{MessageID: m.MessageID, SenderType: "user", SenderID: "ou_owner"}, {MessageID: quote[1], SenderType: "app", SenderID: bot.AppID}}
-		}
-		reply, err := h.SyndraFeishuCommand(t.Context(), inst, engine.ResolvedIdentity{UserID: parseUUID(user)}, m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return reply
-	}
 	runs := func() int { return f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1", bug) }
-	for _, body := range []string{"修得怎么样了？", "请不要修复", "能帮我修一下吗？", "帮我修 QTB-43", "同意"} {
-		say(testUserID, body)
+	f.Insert(t, "channel_user_binding", testutil.Cols{"workspace_id": ws, "channel_type": "feishu", "installation_id": bot.ID, "multica_user_id": other, "channel_user_id": "ou_other"})
+	api.topicMessages = make(map[string]lark.LarkMessage)
+	say := func(user, text, action, target string, risk bool, quote string, want int) string {
+		t.Helper()
+		open := "ou_owner"
+		if user == other {
+			open = "ou_other"
+		}
+		session := f.ChatSession(t, expert, testutil.Cols{"creator_id": user})
+		om := uuid.NewString()
+		binding := f.Insert(t, "channel_chat_session_binding", testutil.Cols{"chat_session_id": session, "installation_id": bot.ID, "channel_type": "feishu", "channel_chat_id": "oc_" + om, "chat_type": "p2p", "last_message_id": om, "route_revision": 1, "context_revision": 1})
+		turn := f.Task(t, expert, testutil.Cols{"runtime_id": rt, "chat_session_id": session, "originator_user_id": user, "accountable_user_id": user, "status": "running", "channel_context_revision": 1})
+		f.Exec(t, "UPDATE agent_task_queue SET chat_input_task_id=id WHERE id=$1", turn)
+		f.Insert(t, "chat_message", testutil.Cols{"chat_session_id": session, "task_id": turn, "role": "user", "content": text, "channel_ingested": true})
+		f.InsertNoID(t, "channel_task_delivery", testutil.Cols{"task_id": turn, "binding_id": binding, "installation_id": bot.ID, "channel_type": "feishu", "channel_chat_id": "oc_" + om, "chat_type": "p2p", "channel_message_id": om, "channel_sender_id": open, "route_revision": 1, "config": `{"syndra_issue":"QTB-42","syndra_root":"om_root"}`}, "task_id=$1", turn)
+		raw, _ := json.Marshal(map[string]string{"text": text})
+		api.incoming = lark.LarkMessage{MessageID: om, MessageType: "text", SenderType: "user", SenderID: open, ParentID: quote, CreateTime: "2000", Content: string(raw)}
+		call := func(method string, body any, status int) (out struct {
+			Reviews []expertReviewOption
+			Reply   string
+		}) {
+			t.Helper()
+			req := newRequestAs(user, method, "/api/issues/syndra-feishu-review", body)
+			testutil.WithHeaders(req, "X-Workspace-ID", ws, "X-Actor-Source", "task_token", "X-Agent-ID", expert, "X-Task-ID", turn)
+			testutil.Call(t, h.SyndraFeishuReview, req).Want(status).JSON(&out)
+			return
+		}
+		options := call("GET", nil, 200).Reviews
+		if action == "" {
+			return ""
+		} // The expert chose to answer without writing.
+		snap := "stale or unavailable"
+		if len(options) == 1 && options[0].Snapshot != "" {
+			snap = options[0].Snapshot
+		}
+		input := expertReviewChoice{Issue: "QTB-42", Action: action, Target: target, AcceptRisk: risk, Snapshot: snap}
+		if action == "revise" && user == testUserID && quote == "om_card" {
+			original := api.incoming
+			api.incoming.Content = `{"text":"这单我另有安排"}`
+			call("POST", input, 409)
+			api.incoming = original
+			api.incoming.CreateTime = "999"
+			call("POST", input, 409)
+			api.incoming = original
+			api.incoming.SenderID = "ou_other"
+			call("POST", input, 403)
+			api.incoming = original
+		}
+		res := call("POST", input, want)
+		if want == 200 && strings.Contains(res.Reply, "已记下：") {
+			if retry := call("POST", input, 200); !strings.Contains(retry.Reply, "不会重复") {
+				t.Fatal("lost receipt on retry", retry)
+			}
+			input.Action = "hold"
+			input.Target = ""
+			input.AcceptRisk = false
+			call("POST", input, 409)
+		}
+		return res.Reply
 	}
-	say(other, "帮我修一下")
-	if runs() != 0 {
-		t.Fatal("notification, question or other actor started repair")
-	}
-	// The chat tool starts the repair; subsequent review decisions still use the inbound route.
+	// The chat tool starts the repair; subsequent decisions use a separate authenticated chat tool.
 	importer := h.syndraBranchImporter(h.Queries)
 	original, err := h.Queries.GetIssueInWorkspace(t.Context(), db.GetIssueInWorkspaceParams{WorkspaceID: parseUUID(ws), ID: parseUUID(bug)})
 	if err != nil {
@@ -112,13 +144,17 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	if r := request(map[string]any{"repo": origin, "candidates": []string{version}}, 200); r["manual_repair"] != true || r["state"] != "waiting" {
 		t.Fatal(r)
 	}
-	if r := say(testUserID, "确认分支 QTB-42 work "+version); !strings.Contains(r, "已在") {
+	wsRow, err := h.Queries.GetWorkspace(t.Context(), parseUUID(ws))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.recordFeishuBranch(t.Context(), inst, parseUUID(testUserID), "om_branch", wsRow, 42, false, "work", version, nil); err != nil || !strings.Contains(r, "已在") {
 		t.Fatal(r)
 	}
 	currentCode := ""
 	prCall := func(operation, head, base, commit string, want int) {
 		t.Helper()
-		req := withURLParam(newRequestAs(testUserID, "POST", "/", map[string]any{"issue": "QTB-42", "repo": "example/work", "base": base, "head": head, "operation": operation, "sha": commit, "review_code": currentCode, "number": 17, "title": "QTB-42: fix"}), "id", bug)
+		req := withURLParam(newRequestAs(testUserID, "POST", "/", map[string]any{"issue": "QTB-42", "repo": "example/work", "base": base, "head": head, "operation": operation, "sha": commit, "review_code": currentCode, "number": 17, "title": "QTB-42: fix", "target_before": strings.Repeat("c", 40), "integrated": commit}), "id", bug)
 		testutil.WithHeaders(req, "X-Workspace-ID", ws, "X-Actor-Source", "task_token", "X-Agent-ID", expert, "X-Task-ID", task)
 		testutil.Call(t, testHandler.SyndraGiteePR, req).Want(want)
 	}
@@ -134,6 +170,9 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 		t.Helper()
 		v := request(map[string]any{"repo": origin, "code_review": map[string]any{"head": head, "sha": sha, "base_sha": strings.Repeat("c", 40), "supersedes": previousCode, "skill_version": "2.7.0", "reviewable_files": 1, "summary": "核对兼容分支和回归验证。", "report": report(verdict, n)}}, 200)["code_review"].(map[string]any)
 		currentCode = v["code"].(string)
+		message := "om_" + currentCode
+		f.Exec(t, "UPDATE local_syndra_code_review SET message_id=$1, installation_id=$2 WHERE issue_id=$3", message, bot.ID, bug)
+		api.topicMessages[message] = lark.LarkMessage{MessageID: message, SenderType: "app", SenderID: bot.AppID, CreateTime: "1000"}
 		return v
 	}
 	old := doReview("💬 COMMENT", 1)
@@ -146,7 +185,7 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	request(map[string]any{"repo": origin, "code_review": map[string]any{"head": head, "sha": strings.Repeat("b", 40), "base_sha": strings.Repeat("c", 40), "report": report("✅ APPROVE", 0), "skill_version": "2.7.0", "reviewable_files": 1, "summary": "replacement", "supersedes": currentCode}}, 409)
 	msg := notifications.NotificationMessage{WorkspaceID: ws, RecipientUserID: testUserID, Type: "mentioned", IssueID: bug, IssueIdentifier: "QTB-42"}
 	f.QueryRow(t, "SELECT id::text,body,details FROM inbox_item WHERE issue_id=$1 AND details->>'code'=$2", bug, old["code"]).Scan(&msg.InboxItemID, &msg.Body, &msg.Details)
-	if !strings.Contains(msg.Body, "按评审修") {
+	if !strings.Contains(msg.Body, currentCode) {
 		t.Fatal(msg.Body)
 	}
 	sender := SyndraExpertNotifications{Handler: h}
@@ -156,18 +195,19 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	if len(api.cards) != 1 {
 		t.Fatal("no formatted review prompt")
 	}
-	say(other, "按评审修")
-	say(testUserID, "暂不改")
-	say(testUserID, "接受风险")
+	api.topicMessages["om_card"] = lark.LarkMessage{MessageID: "om_card", SenderType: "app", SenderID: bot.AppID, CreateTime: "1000"}
+	say(other, "照他们说的弄", "revise", "", false, "", 409)
+	say(testUserID, "先留在这里，别往外送", "hold", "", false, "", 200)
+	say(testUserID, "我知道这些隐患，先记下", "accept", "", false, "", 200)
 	prCall("ensure", head, "test", sha, 409)
-	say(testUserID, "暂不改")
-	say(testUserID, "提 PR 到 test")
-	say(testUserID, "同意合入 test abcdef123456")
+	say(testUserID, "先留在这里，别往外送", "hold", "", false, "", 200)
+	say(testUserID, "测试线开个请求给我过目", "request_pr", "test", false, "", 200)
+	say(testUserID, "之前提过什么？", "", "", false, "", 200)
 	if runs() != 1 {
 		t.Fatal("an implicit, stale or non-owner reply resumed work")
 	}
 	custom := "第二项别动，只修第一项，保留原校验"
-	say(testUserID, custom, "om_card")
+	say(testUserID, custom, "revise", "", false, "om_card", 200)
 	state := request(map[string]any{"repo": origin}, 200)["code_review"].(map[string]any)
 	if state["action"] != "revise" || state["instruction"] != custom || runs() != 2 {
 		t.Fatal("lost owner's decision", state)
@@ -179,11 +219,11 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	if clean["code"] == old["code"] || clean["action"] != nil {
 		t.Fatal("new snapshot inherited old decision")
 	}
-	say(testUserID, "提 PR 到 test", "om_card")
-	say(testUserID, old["code"].(string)+" 提 PR 到 test")
+	say(testUserID, "留个请求让测试看", "request_pr", "test", false, "om_card", 409)
+	say(testUserID, "刚才那份报告", "request_pr", "test", false, "om_"+old["code"].(string), 409)
 	prCall("ensure", head, "test", sha, 409)
-	say(testUserID, "提 PR 到 release/v3.1")
-	say(testUserID, "提 PR 到 release/v3.1")
+	say(testUserID, "在 release/v3.1 给我留个请求，我来审", "request_pr", "release/v3.1", false, "", 200)
+	say(testUserID, "在 release/v3.1 给我留个请求，我来审", "request_pr", "release/v3.1", false, "", 200)
 	prCall("ensure", head, "test", sha, 409)
 	prCall("ensure", head, "release/v3.1", strings.Repeat("a", 40), 409)
 	prCall("ensure", "bug/QTB-42-other", "release/v3.1", sha, 409)
@@ -198,14 +238,31 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	previousCode = ""
 	f.Exec(t, `UPDATE issue SET metadata=metadata||'{"multica_bug_automation":true}' WHERE id=$1`, bug)
 	doReview("✅ APPROVE", 1)
-	say(testUserID, "提 PR 到 test")
+	say(testUserID, "测试线开个请求给我过目", "request_pr", "test", false, "", 200)
 	prCall("ensure", head, "test", sha, 409)
-	say(testUserID, "接受风险，提 PR 到 test")
+	say(testUserID, "别开请求，让测试线直接拿到修复", "direct_merge", "test", false, "", 200)
+	prCall("check-direct", head, "test", sha, 409)
+	say(testUserID, "这几项我承担，让测试那边审一下请求", "request_pr", "test", true, "", 200)
 	prCall("authorize", head, "test", sha, 200)
 	prCall("ensure", head, "test", sha, 200)
 	prCall("record-pr", head, "test", sha, 200)
 	prCall("ensure", head, "test", sha, 409)
-	if r := say(testUserID, "提 PR 到 test"); !strings.Contains(r, "https://gitee.com/example/work/pulls/17") {
+	if r := say(testUserID, "测试线开个请求给我过目", "request_pr", "test", false, "", 200); !strings.Contains(r, "https://gitee.com/example/work/pulls/17") {
 		t.Fatal(r)
+	}
+	prCall("check-direct", head, "test", sha, 409)
+	say(other, "直接发测试", "direct_merge", "test", false, "", 409)
+	say(testUserID, "直接送生产", "direct_merge", "release", false, "", 400)
+	prCall("check-direct", head, "release", sha, 409)
+	say(testUserID, "这次通过，别再建请求，进原版本线就行", "direct_merge", "@version", false, "", 200)
+	prCall("check-direct", head, version, sha, 200)
+	prCall("ensure", head, version, sha, 409)
+	prCall("check-direct", head, "test", sha, 409)
+	prCall("check-direct", head, version, strings.Repeat("d", 40), 409)
+	prCall("record-direct", head, version, sha, 403)
+	receipt := withURLParam(newRequestAs(testUserID, "POST", "/", map[string]any{"issue": "QTB-42", "repo": "example/work", "base": version, "head": head, "operation": "record-direct", "sha": sha, "target_before": strings.Repeat("c", 40), "integrated": sha, "review_code": currentCode}), "taskId", task)
+	testutil.Call(t, testHandler.RecordSyndraDirectMerge, receipt).Want(200)
+	if r := say(testUserID, "还是直接送原版本", "direct_merge", "@version", false, "", 200); !strings.Contains(r, sha) {
+		t.Fatal("missing previous merge acknowledgement", r)
 	}
 }

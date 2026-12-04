@@ -25,6 +25,14 @@ type repairCandidate struct {
 	Issue string `json:"issue"`
 }
 
+// Snapshots bind a model decision to the actual owner's turn, not to words
+// supplied by the model. Each operation also pins the object it displayed.
+func expertSnapshot(t branchChatTurn, m lark.LarkMessage, text string, scope ...string) string {
+	v := append([]string{t.delivery.TaskID.String(), t.topicKey(), m.MessageID, m.ParentID, m.RootID, text}, scope...)
+	b, _ := json.Marshal(v)
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
 // Only expose titles the sender can already see. Include their ongoing manual
 // repairs so repeating a request in a flat DM returns the original receipt.
 func (h *Handler) repairCandidates(ctx context.Context, t branchChatTurn) ([]repairCandidate, bool, error) {
@@ -62,7 +70,7 @@ func (h *Handler) SyndraFeishuRepair(w http.ResponseWriter, r *http.Request) {
 	text := lark.RepairRequestText(m, t.inst.BotOpenID)
 	// Bind the read and write to the same words even if the message was edited.
 	topic := t.topicKey()
-	snapshot := fmt.Sprintf("%x", sha256.Sum256([]byte(t.delivery.TaskID.String()+"\x00"+topic+"\x00"+m.MessageID+"\x00"+text)))
+	snapshot := expertSnapshot(t, m, text, "repair")
 	var candidates []repairCandidate
 	var more bool
 	if topic == "" {
@@ -106,7 +114,7 @@ func (h *Handler) SyndraFeishuRepair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e := externalissue.FeishuBranchEvidence{IssueKey: key, UserText: strings.ToUpper(text)}
-	if !e.AllowsIssue(t.ws.IssuePrefix, true) {
+	if topic == "" && !e.AllowsIssue(t.ws.IssuePrefix, true) {
 		writeError(w, 409, "这条消息提到了其他 Bug，请核对要处理的是哪张")
 		return
 	}

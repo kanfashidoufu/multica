@@ -1,4 +1,4 @@
-"""Create/check a Gitee PR through the assigned Multica issue run, not a personal token."""
+"""Deliver one reviewed commit using the current owner's selected mode."""
 import json
 import os
 import re
@@ -47,9 +47,49 @@ def git(directory, *args):
     return subprocess.check_output(["git", "-C", directory, *args], env=env, text=True, timeout=45).strip()
 
 
+def direct_merge(directory, target, review, payload):
+    sha = payload["sha"]
+    tip = git(directory, "rev-parse", "FETCH_HEAD^{commit}")
+    if git(directory, "merge-base", tip, sha) == sha:
+        # Recover a lost acknowledgement without writing the target a second time.
+        before = tip if tip == sha else git(directory, "rev-parse", tip+"^1")
+        integrated = tip
+    else:
+        if git(directory, "merge-base", tip, sha) != review["base_sha"]:
+            raise Refused("The target would include changes outside this review; prepare a target-specific review.")
+        before = tip
+        if tip == review["base_sha"]:
+            integrated = sha
+        else:
+            # Only a clean two-parent merge can reuse the existing review. Do
+            # not check out the target, edit a conflict, or disturb another run.
+            try:
+                tree = git(directory, "merge-tree", "--write-tree", tip, sha)
+            except subprocess.CalledProcessError:
+                raise Refused("Cannot merge cleanly; target unchanged. Resolve and review a new candidate.") from None
+            if not re.fullmatch("[0-9a-f]{40}", tree):
+                raise Refused("Could not verify the clean merge tree")
+            integrated = git(directory, "commit-tree", tree, "-p", tip, "-p", sha, "-m", "Merge reviewed "+payload["issue"]+" into "+target)
+        git(directory, "merge-base", "--is-ancestor", before, integrated)
+        check = broker(dict(payload, operation="check-direct", target_before=before, integrated=integrated))
+        if check.get("state")!="check-direct" or check.get("head_sha")!=sha or check.get("merge_sha")!=integrated:
+            raise Refused("No direct-merge authorization for the reviewed commit")
+        ref = "refs/heads/"+target
+        # The ancestor check makes this a fast-forward only; the exact lease
+        # additionally refuses a concurrently moved or deleted target.
+        git(directory, "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":"+before, "origin", integrated+":"+ref)
+    try:
+        result = broker(dict(payload,operation="verify-direct",target_before=before,integrated=integrated))
+    except (Refused, OSError) as exc:
+        raise Refused(f"Do not push again. {target} was updated or already contained {sha}; remote confirmation/recording is pending. Verify the remote tip and receipt: {exc}") from None
+    if result.get("state")!="verify-direct" or result.get("merge_sha")!=integrated or result.get("head_sha")!=sha:
+        raise Refused("Remote receipt unverified; inspect target before retrying")
+    print(target+" "+integrated)
+
+
 def run(args):
-    if len(args) != 8 or args[0] != "ensure":
-        raise Refused("Use ensure ISSUE DIR TARGET TASK_BRANCH SHA TITLE BODY_FILE; promotion is disabled")
+    if len(args) != 8 or args[0] not in ("ensure", "direct"):
+        raise Refused("Use ensure|direct ISSUE DIR TARGET TASK_BRANCH SHA TITLE BODY_FILE")
     op, issue, directory, base, head, sha, title, body_file = args
     if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", issue) or not re.fullmatch("[0-9a-f]{40}", sha):
         raise Refused("Expected the issue key and reviewed commit SHA")
@@ -66,18 +106,24 @@ def run(args):
         raise Refused("Use the clean, reviewed task branch")
     result=json.loads(subprocess.check_output(["multica","issue","syndra-branch",issue,"--repo",origin],text=True,timeout=30))
     review=result.get("code_review") or {}
-    if not (review.get("action")=="request_pr" and review.get("target")==base and review.get("head")==head
+    mode = "direct_merge" if op=="direct" else "request_pr"
+    if not (review.get("action")==mode and review.get("target")==base and review.get("head")==head
             and review.get("sha")==sha and result.get("branch")!=head and review.get("branch")==result.get("branch")
             and review.get("branch_decision")==result.get("decision_comment_id")):
         raise Refused("No current owner request for this target and reviewed commit")
     git(directory,"fetch","--no-tags","origin","refs/heads/"+base)
+    payload=dict(issue=issue,repo=repo,base=base,head=head,sha=sha,title=title,review_code=review["code"])
+    if op=="direct":
+        if base not in ("test",result["branch"]):
+            raise Refused("Only the confirmed version branch or test may receive a direct merge")
+        return direct_merge(directory, base, review, payload)
     ancestor=git(directory,"merge-base",sha,"FETCH_HEAD")
     if ancestor==sha:
         raise Refused("Target already contains this head; do not open an empty PR")
     if ancestor!=review.get("base_sha"):
         raise Refused("Target would include a different diff; prepare and review a target-specific candidate first")
     body=Path(body_file).read_text(encoding="utf8")
-    payload=dict(issue=issue,repo=repo,base=base,head=head,sha=sha,title=title,body=body,review_code=review["code"])
+    payload["body"]=body
     permission=broker(dict(payload,operation="authorize"))
     if not (permission.get("authorized") is True and all(permission.get(k)==payload[k] for k in ("issue","base","head","sha","review_code"))):
         raise Refused("No live issue authorization; no branch was pushed")

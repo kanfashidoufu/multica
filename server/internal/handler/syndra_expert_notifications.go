@@ -175,11 +175,20 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 	} else {
 		content, rich = lark.FormatExpertNotification(enterpriseLark.NotificationText(msg), body, issueURL)
 	}
-	root, err := h.expertIssueRoot(ctx, selected.ID, user, bug.ID, idType, recipient, func(key string) (string, error) {
-		card := lark.ExpertTopicCard(msg.IssueIdentifier, bug.Title, bug.Metadata, issueURL)
-		card.InstallationID, card.RecipientIDType, card.RecipientID, card.IdempotencyKey = creds, idType, recipient, key
-		return h.LarkAPIClient.SendMarkdownCard(ctx, card)
-	})
+	var root string
+	if idType == "open_id" {
+		root, err = h.boundExpertIssueRoot(ctx, selected, user, bug.ID, binding, creds)
+		if err != nil {
+			return err
+		}
+	}
+	if root == "" {
+		root, err = h.expertIssueRoot(ctx, selected.ID, user, bug.ID, idType, recipient, func(key string) (string, error) {
+			card := lark.ExpertTopicCard(msg.IssueIdentifier, bug.Title, bug.Metadata, issueURL)
+			card.InstallationID, card.RecipientIDType, card.RecipientID, card.IdempotencyKey = creds, idType, recipient, key
+			return h.LarkAPIClient.SendMarkdownCard(ctx, card)
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -215,7 +224,7 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 		}
 		if err == nil && next != "" {
 			deliveredID = next
-			_, err = h.DB.Exec(ctx, `UPDATE local_syndra_feishu_issue_topic SET root_message_id=$1 WHERE installation_id=$2 AND member_id=$3 AND issue_id=$4 AND recipient_type=$5 AND recipient_id=$6 AND root_message_id=$7`, next, selected.ID, user, bug.ID, idType, recipient, root)
+			_, err = h.DB.Exec(ctx, `UPDATE local_syndra_feishu_issue_topic SET root_message_id=$1 WHERE installation_id=$2 AND member_id=$3 AND issue_id=$4 AND root_message_id=$5`, next, selected.ID, user, bug.ID, root)
 		}
 	}
 	var review struct{ Reason, Repo, Code string }

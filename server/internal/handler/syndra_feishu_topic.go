@@ -2,7 +2,10 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -16,6 +19,119 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
+
+// Older roots were indexed by the addressing scheme used to send them. Only
+// cross that boundary with evidence of the same bot and private conversation;
+// a matching Multica display name or an old binding alone is not sufficient.
+func (h *Handler) boundExpertIssueRoot(ctx context.Context, bot lark.Installation, user, issue pgtype.UUID, binding db.ChannelUserBinding, creds lark.InstallationCredentials) (string, error) {
+	rows, err := h.DB.Query(ctx, `SELECT recipient_type,recipient_id,root_message_id FROM local_syndra_feishu_issue_topic
+		WHERE installation_id=$1 AND member_id=$2 AND issue_id=$3 AND (recipient_type IN ('user_id','union_id') OR (recipient_type='open_id' AND recipient_id=$4)) ORDER BY root_message_id`, bot.ID, user, issue, binding.ChannelUserID)
+	if err != nil {
+		return "", err
+	}
+	type entry struct{ Kind, Address, Root string }
+	roots, err := pgx.CollectRows(rows, pgx.RowToStructByPos[entry])
+	if err != nil || len(roots) == 0 {
+		return "", err
+	}
+	exact := ""
+	for _, r := range roots {
+		if r.Kind == "open_id" {
+			exact = r.Root
+		}
+	}
+	if len(roots) == 1 && exact != "" {
+		return exact, nil
+	}
+	// Recorded aliases for a single root also need no provider call.
+	if exact != "" && !slices.ContainsFunc(roots, func(r entry) bool { return r.Root != exact }) {
+		return exact, nil
+	}
+	var peer lark.TopicPeer
+	var route struct {
+		Chat string `json:"syndra_topic_chat"`
+		App  string `json:"syndra_topic_app"`
+	}
+	_ = json.Unmarshal(binding.Config, &route)
+	if route.Chat == "" || route.App != bot.AppID {
+		// Existing installations can already have an immutable delivery from
+		// the authenticated sender, including an ordinary (non-topic) DM.
+		err = h.DB.QueryRow(ctx, `SELECT coalesce(nullif(config->>'chat_id',''),channel_chat_id) FROM channel_task_delivery
+			WHERE installation_id=$1 AND channel_type='feishu' AND chat_type='p2p' AND channel_sender_id=$2
+			ORDER BY created_at DESC LIMIT 1`, bot.ID, binding.ChannelUserID).Scan(&route.Chat)
+		if errors.Is(err, pgx.ErrNoRows) {
+			route.Chat = ""
+			if lookup, ok := h.LarkAPIClient.(interface {
+				LookupTopicPeer(context.Context, lark.InstallationCredentials, string) (lark.TopicPeer, error)
+			}); ok {
+				peer, err = lookup.LookupTopicPeer(ctx, creds, binding.ChannelUserID)
+				if err != nil {
+					if exact != "" {
+						return exact, nil
+					}
+					return "", err
+				}
+				if peer.OpenID != binding.ChannelUserID || peer.UserID == "" && peer.UnionID == "" {
+					if exact != "" {
+						return exact, nil
+					}
+					return "", errors.New("could not verify the earlier Feishu topic recipient")
+				}
+			} else {
+				return exact, nil
+			}
+		} else if err != nil {
+			return "", err
+		}
+	}
+	var oldest string
+	var first int64
+	var unverifiedAlias bool
+	for _, r := range roots {
+		root := r.Root
+		if route.Chat == "" && r.Kind != "open_id" && !(r.Kind == "user_id" && r.Address == peer.UserID) && !(r.Kind == "union_id" && r.Address == peer.UnionID) {
+			unverifiedAlias = unverifiedAlias || (r.Kind == "user_id" && peer.UserID == "") || (r.Kind == "union_id" && peer.UnionID == "")
+			continue
+		}
+		msgs, e := h.LarkAPIClient.GetMessage(ctx, creds, root)
+		if e != nil {
+			if lark.ReplyRootGone(e) {
+				continue
+			}
+			if exact != "" {
+				return exact, nil
+			}
+			return "", e
+		}
+		if len(msgs) != 1 {
+			continue
+		}
+		m := msgs[0]
+		if m.MessageID != root || m.Deleted || m.UpperMessageID != "" || m.SenderType != "app" || m.SenderID == "" || (m.SenderID != bot.AppID && m.SenderID != bot.BotOpenID) || route.Chat != "" && m.ChatID != route.Chat {
+			continue
+		}
+		ms, e := strconv.ParseInt(m.CreateTime, 10, 64)
+		if e != nil || ms <= 0 {
+			continue
+		}
+		if oldest == "" || ms < first {
+			oldest, first = root, ms
+		}
+	}
+	if oldest != "" && exact == "" {
+		_, err = h.rememberExpertRoot(ctx, bot.ID, user, issue, "open_id", binding.ChannelUserID, oldest)
+		if err != nil {
+			return "", err
+		}
+	}
+	if oldest == "" {
+		oldest = exact
+	}
+	if oldest == "" && unverifiedAlias {
+		return "", errors.New("cannot identify the original private topic with the available Feishu identity fields")
+	}
+	return oldest, nil
+}
 
 func (h *Handler) expertIssueRoot(ctx context.Context, installation, member, issue pgtype.UUID, kind, address string, send func(key string) (string, error)) (string, error) {
 	const scope = "installation_id=$1 AND member_id=$2 AND issue_id=$3 AND recipient_type=$4 AND recipient_id=$5"

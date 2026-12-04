@@ -689,7 +689,7 @@ func (c *httpAPIClient) GetMessage(ctx context.Context, creds InstallationCreden
 		if isTokenError(resp.Code) {
 			c.invalidateToken(creds.AppID)
 		}
-		return nil, fmt.Errorf("lark http client: get message: code=%d msg=%q", resp.Code, resp.Msg)
+		return nil, &APIError{Op: "get message", Code: resp.Code, Msg: resp.Msg}
 	}
 
 	out := make([]LarkMessage, 0, len(resp.Data.Items))
@@ -1180,6 +1180,7 @@ func (c *httpAPIClient) BatchGetUsers(ctx context.Context, creds InstallationCre
 // flat `sender.id` / `mentions[].id` string (not a nested id object).
 type larkRESTMessageItem struct {
 	MessageID      string `json:"message_id"`
+	ChatID         string `json:"chat_id"`
 	RootID         string `json:"root_id"`
 	ParentID       string `json:"parent_id"`
 	ThreadID       string `json:"thread_id"`
@@ -1205,6 +1206,7 @@ type larkRESTMessageItem struct {
 func (it larkRESTMessageItem) normalize() LarkMessage {
 	m := LarkMessage{
 		MessageID:      it.MessageID,
+		ChatID:         it.ChatID,
 		MessageType:    it.MsgType,
 		Content:        it.Body.Content,
 		SenderID:       it.Sender.ID,
@@ -1233,8 +1235,21 @@ func (it larkRESTMessageItem) normalize() LarkMessage {
 // works in single-bot deployments where open_id-based matching is
 // unambiguous.
 func (c *httpAPIClient) fetchBotUnionID(ctx context.Context, creds InstallationCredentials, openID string) (string, error) {
+	p, err := c.LookupTopicPeer(ctx, creds, openID)
+	return p.UnionID, err
+}
+
+type TopicPeer struct {
+	OpenID  string `json:"open_id"`
+	UserID  string `json:"user_id"`
+	UnionID string `json:"union_id"`
+}
+
+// LookupTopicPeer is used only when an older topic has a different recipient
+// address and no authenticated private chat is available for comparison.
+func (c *httpAPIClient) LookupTopicPeer(ctx context.Context, creds InstallationCredentials, openID string) (TopicPeer, error) {
 	if openID == "" {
-		return "", errors.New("empty open_id")
+		return TopicPeer{}, errors.New("empty open_id")
 	}
 	q := url.Values{}
 	q.Set("user_id_type", "open_id")
@@ -1243,13 +1258,11 @@ func (c *httpAPIClient) fetchBotUnionID(ctx context.Context, creds InstallationC
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 		Data struct {
-			User struct {
-				UnionID string `json:"union_id"`
-			} `json:"user"`
+			User TopicPeer `json:"user"`
 		} `json:"data"`
 	}
 	if err := c.doAuthedJSON(ctx, creds, http.MethodGet, path, nil, &resp); err != nil {
-		return "", fmt.Errorf("contact users: %w", err)
+		return TopicPeer{}, fmt.Errorf("contact users: %w", err)
 	}
 	if resp.Code != 0 {
 		// invalidateToken is keyed by app_id (the cache key on
@@ -1259,9 +1272,9 @@ func (c *httpAPIClient) fetchBotUnionID(ctx context.Context, creds InstallationC
 		if isTokenError(resp.Code) {
 			c.invalidateToken(creds.AppID)
 		}
-		return "", fmt.Errorf("contact users: code=%d msg=%q", resp.Code, resp.Msg)
+		return TopicPeer{}, fmt.Errorf("contact users: code=%d msg=%q", resp.Code, resp.Msg)
 	}
-	return resp.Data.User.UnionID, nil
+	return resp.Data.User, nil
 }
 
 // doJSON encapsulates the verb + URL + auth-header + JSON

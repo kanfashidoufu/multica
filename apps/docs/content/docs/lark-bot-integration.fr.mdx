@@ -84,11 +84,11 @@ En privé, l’expert associe automatiquement l’expéditeur si son identité F
 
 Lorsque la réparation automatique démarre, l’expert vous prévient dans le fil du bug. Une attribution ou une mise en file d’attente ne déclenche pas ce message.
 
-Même hors du pilote, le responsable peut décrire dans le fil du bug ce qui doit changer, sans commande particulière. En message privé, il suffit de préciser le bug concerné. Demander des nouvelles ne lance pas de correction. Les deux modes passent par la même revue QTB. En cas de problème, répondez `按评审修`, précisez vos propres corrections (`我的改法：…`) ou suspendez-les (`暂不改`). Une PR Gitee n’est créée que sur demande explicite avec la branche cible ; tout risque restant doit être accepté. Aucune fusion automatique vers test ou une autre branche.
+Même hors du pilote automatique, le responsable peut demander une correction dans le fil du bug. Après la revue, il peut préciser les points à corriger, suspendre le travail, demander une PR vers une branche ou choisir explicitement une fusion directe vers la branche de version confirmée ou test. Une PR ne fusionne rien et tout risque restant doit être accepté. Demander des nouvelles ne modifie pas le code.
 
 Un administrateur peut définir `GITEE_TOKEN` dans les paramètres de l’agent expert. Après la mise à jour du daemon partagé, les nouvelles exécutions utilisent ce jeton pour les PR autorisées. N’envoyez pas le jeton dans la conversation.
 
-Les notifications de l’expert s’ajoutent aux notifications existantes. En privé, indiquez à l’expert la branche voulue avec vos propres mots. Il vérifie vos bugs en attente et pose une question si la cible est ambiguë. Le raccourci `确认分支 <identifiant> [dépôt] <branche>` accepte aussi un identifiant sous forme de lien et un nom court de dépôt non ambigu. Le bug reprend après confirmation. Les confirmations de branche courtes sont envoyées en texte simple. Les réponses en Markdown conservent leur mise en forme, notamment les liens, les listes et le code en ligne.
+Les notifications de progression et de blocage restent dans le fil du bug, sans remplacer les notifications habituelles. Les réponses ci-dessus sont des exemples, pas des commandes : indiquez avec vos mots la branche, les corrections demandées ou le mode de livraison. En cas d’ambiguïté, l’expert pose une question. Les réponses courtes sont en texte simple et les rapports conservent le Markdown.
 
 Les rapports de correction envoyés par l’expert conservent aussi leur mise en forme Markdown, même lorsqu’une mention déclenche la notification. Les accusés de réception courts restent en texte simple.
 
