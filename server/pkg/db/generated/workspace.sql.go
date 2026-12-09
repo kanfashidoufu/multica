@@ -145,6 +145,15 @@ cleared_code_reviews AS (
 cleared_manual_repairs AS (
     DELETE FROM local_syndra_manual_repair WHERE workspace_id=$1
 ),
+cleared_personal_branches AS (
+    DELETE FROM local_syndra_personal_branch WHERE workspace_id=$1
+),
+cleared_branch_waits AS (
+    DELETE FROM local_syndra_branch_wait WHERE workspace_id=$1
+),
+cleared_branch_overrides AS (
+    DELETE FROM local_syndra_branch_override WHERE workspace_id=$1
+),
 cleared_syndra_topics AS (
     DELETE FROM local_syndra_feishu_issue_topic WHERE installation_id IN (SELECT ci.id FROM channel_installation ci WHERE ci.workspace_id=$1)
 ),

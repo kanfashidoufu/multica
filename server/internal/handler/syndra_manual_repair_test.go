@@ -26,7 +26,7 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	rt := f.Runtime(t, "manual runtime")
 	expert := f.Agent(t, externalissue.BugExpertName, rt, testutil.Cols{"visibility": "workspace", "permission_mode": "public_to"})
 	f.Insert(t, "agent_invocation_target", testutil.Cols{"agent_id": expert, "target_type": "workspace", "target_id": ws})
-	for _, table := range []string{"local_syndra_manual_repair", "local_syndra_code_review", "issue", "comment", "inbox_item", "issue_wakeup", "activity_log", "channel_installation", "channel_user_binding"} {
+	for _, table := range []string{"local_syndra_manual_repair", "local_syndra_code_review", "local_syndra_personal_branch", "local_syndra_branch_wait", "local_syndra_branch_override", "issue", "comment", "inbox_item", "issue_wakeup", "activity_log", "channel_installation", "channel_user_binding"} {
 		f.Cleanup(t, "DELETE FROM "+table+" WHERE workspace_id=$1", ws)
 	}
 	f.Cleanup(t, "DELETE FROM agent_task_queue WHERE issue_id IN (SELECT id FROM issue WHERE workspace_id=$1)", ws)
@@ -148,9 +148,16 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, err := h.recordFeishuBranch(t.Context(), inst, parseUUID(testUserID), "om_branch", wsRow, 42, false, "work", version, nil); err != nil || !strings.Contains(r, "已在") {
+	if r, err := h.recordFeishuBranch(t.Context(), inst, parseUUID(testUserID), "om_branch", wsRow, 42, false, false, "work", version, nil); err != nil || !strings.Contains(r, "已在") {
 		t.Fatal(r)
 	}
+	// Feishu branch confirmation immediately enqueues the continuation run; advance the active task to it.
+	if runs() != 2 {
+		t.Fatalf("expected immediate continuation run after branch confirmation, got %d runs", runs())
+	}
+	f.Exec(t, "UPDATE agent_task_queue SET status='completed', completed_at=now() WHERE id=$1", task)
+	f.QueryRow(t, "SELECT id::text FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND status='queued' ORDER BY created_at DESC LIMIT 1", bug, expert).Scan(&task)
+	f.Exec(t, "UPDATE agent_task_queue SET status='running' WHERE id=$1", task)
 	currentCode := ""
 	prCall := func(operation, head, base, commit string, want int) {
 		t.Helper()
@@ -176,7 +183,7 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 		return v
 	}
 	old := doReview("💬 COMMENT", 1)
-	if old["code"] != doReview("💬 COMMENT", 1)["code"] || runs() != 1 || f.Count(t, "SELECT count(*) FROM inbox_item WHERE issue_id=$1 AND details->>'reason'='syndra_code_review'", bug) != 1 {
+	if old["code"] != doReview("💬 COMMENT", 1)["code"] || runs() != 2 || f.Count(t, "SELECT count(*) FROM inbox_item WHERE issue_id=$1 AND details->>'reason'='syndra_code_review'", bug) != 1 {
 		t.Fatal("duplicate or missing review notification")
 	}
 	if f.Count(t, "SELECT count(*) FROM comment WHERE issue_id=$1 AND author_type='system' AND content LIKE '%qtb-local-code-review%'", bug) != 1 {
@@ -203,13 +210,13 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	say(testUserID, "先留在这里，别往外送", "hold", "", false, "", 200)
 	say(testUserID, "测试线开个请求给我过目", "request_pr", "test", false, "", 200)
 	say(testUserID, "之前提过什么？", "", "", false, "", 200)
-	if runs() != 1 {
+	if runs() != 2 {
 		t.Fatal("an implicit, stale or non-owner reply resumed work")
 	}
 	custom := "第二项别动，只修第一项，保留原校验"
 	say(testUserID, custom, "revise", "", false, "om_card", 200)
 	state := request(map[string]any{"repo": origin}, 200)["code_review"].(map[string]any)
-	if state["action"] != "revise" || state["instruction"] != custom || runs() != 2 {
+	if state["action"] != "revise" || state["instruction"] != custom || runs() != 3 {
 		t.Fatal("lost owner's decision", state)
 	}
 	prCall("ensure", head, "test", sha, 409)
@@ -228,7 +235,7 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	prCall("ensure", head, "release/v3.1", strings.Repeat("a", 40), 409)
 	prCall("ensure", "bug/QTB-42-other", "release/v3.1", sha, 409)
 	prCall("ensure", head, "release/v3.1", sha, 200)
-	if runs() != 2 {
+	if runs() != 3 {
 		t.Fatal("duplicate continuation")
 	}
 	// Repeat the same gate on an automatic issue without a manual grant.

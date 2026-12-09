@@ -185,9 +185,11 @@ func (h *Handler) SyndraFeishuReview(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		o := expertReviewOption{Code: v.Code, Repo: row.Repo, Branch: branch, SHA: v.SHA, Summary: v.Summary, Verdict: v.Verdict, Findings: v.Findings, Action: v.Action, Target: v.Target, Accepted: v.Accepted, PRURL: v.PRURL, MergeSHA: v.MergeSHA}
-		// A stale quote can still display today's review for clarification.
-		// Only the actual notice, topic or a verified revision-specific offer can grant a write snapshot.
-		if text != "" && (m.ParentID == "" || m.ParentID == binding.Root || m.ParentID == row.MessageID.String || strings.Contains(prior, v.Code)) {
+		// A stale quote of a previous review notice stays read-only for clarification.
+		// Normal replies in the Bug's own topic thread, direct DMs, quotes of the
+		// current review notice, or replies to a verified recent bot follow-up can act.
+		recentNonReviewFollowup := t.topicKey() != "" && binding.Root != "" && m.RootID == binding.Root && prior != "" && !strings.Contains(prior, "评审编号：")
+		if text != "" && (m.ParentID == "" || m.ParentID == binding.Root || m.ParentID == row.MessageID.String || strings.Contains(prior, v.Code) || recentNonReviewFollowup) {
 			o.Snapshot = expertSnapshot(t, m, text, "review", in.Issue, row.Repo, v.Code, v.SHA, id, row.MessageID.String, v.Action, v.Target, strconv.FormatBool(v.Accepted), prior)
 		}
 		options = append(options, o)

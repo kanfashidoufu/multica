@@ -112,11 +112,17 @@ func (i *Importer) DelegateManualRepair(ctx context.Context, original db.Issue, 
 			note, err = applyReviewReply(ctx, q, bug, user, expert, *reviewReply)
 			return err
 		}
-		if (active && grant.MemberID == user && grant.AgentID == expert) || (bugAutomationEnrolled(bug.Metadata) && bug.AssigneeType.String == "agent" && bug.AssigneeID == expert) {
+		_, pilot := configuredBugAutomationAssignees(i.Config.BugAutomationAssignees)[s.Name]
+		if (active && grant.MemberID == user && grant.AgentID == expert) || (pilot && bugAutomationEnrolled(bug.Metadata) && bug.AssigneeType.String == "agent" && bug.AssigneeID == expert) {
 			note = "专家已接手这张 Bug，不会重复启动修复。"
 			return errBugRouteChanged
 		}
-		if bug.AssigneeType.String != "member" || bug.AssigneeID != user || bugAutomationEnrolled(bug.Metadata) {
+		// Allow takeover both from a normal member-assigned bug AND from a bug
+		// previously auto-enrolled under a prior pilot owner that was later
+		// reassigned in Syndra to this non-pilot owner (breaks the QTB-2365/QTB-2422 deadlock).
+		memberOwned := bug.AssigneeType.String == "member" && bug.AssigneeID == user && !bugAutomationEnrolled(bug.Metadata)
+		reassignedPilotTakeover := bug.AssigneeType.String == "agent" && bug.AssigneeID == expert && bugAutomationEnrolled(bug.Metadata) && !pilot
+		if !memberOwned && !reassignedPilotTakeover {
 			return ErrBranchInput
 		}
 		busy, err := q.HasConflictingBugRepairTask(ctx, db.HasConflictingBugRepairTaskParams{IssueID: bug.ID})
@@ -137,6 +143,9 @@ func (i *Importer) DelegateManualRepair(ctx context.Context, original db.Issue, 
 			return err
 		}
 		if err = q.StartManualBugRepair(ctx, db.StartManualBugRepairParams{WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, AgentID: expert, MemberID: user, SourceScope: raw}); err != nil {
+			return err
+		}
+		if err = q.DeleteSyndraBranchWaitsForIssue(ctx, db.DeleteSyndraBranchWaitsForIssueParams{WorkspaceID: bug.WorkspaceID, IssueID: bug.ID}); err != nil {
 			return err
 		}
 		_, err = q.CreateComment(ctx, db.CreateCommentParams{ID: dbid.NewV7(), WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, AuthorType: "member", AuthorID: user, Type: "comment", Content: request.Text, SourceTaskID: request.TaskID})
@@ -196,4 +205,81 @@ func (i *Importer) DelegateManualRepair(ctx context.Context, original db.Issue, 
 		return result, note, nil
 	}
 	return result, note, err
+}
+
+// AutoDelegateFromOwnerComment grants manual repair authority when the current
+// verified Syndra assignee personally triggered this expert run on the original
+// Bug (for example after a Syndra reassignment, like QTB-2365).
+func (i *Importer) AutoDelegateFromOwnerComment(ctx context.Context, original db.Issue, expert, user pgtype.UUID) (bool, error) {
+	tx, err := i.IssueService.TxStarter.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	q := i.Queries.WithTx(tx)
+	bug, err := q.LockIssueForDescriptionUpdate(ctx, db.LockIssueForDescriptionUpdateParams{WorkspaceID: original.WorkspaceID, ID: original.ID})
+	if err != nil {
+		return false, err
+	}
+	var s manualScope
+	var status struct {
+		Code string `json:"bug_status"`
+		Name string `json:"bug_status_name"`
+	}
+	_ = json.Unmarshal(bug.Metadata, &status)
+	source := BugSyncItem{Status: status.Code, StatusName: status.Name}
+	if !IsSyndraBug(bug) || bug.Status == "done" || bug.Status == "cancelled" || bugStateForSync(defaultBugProvider, source).terminalBySyndra || json.Unmarshal(bug.Metadata, &s) != nil || s.Version < 1 || s.Fallback != "" {
+		return false, nil
+	}
+	if bug.AssigneeType.String != "agent" || bug.AssigneeID != expert {
+		return false, nil
+	}
+	txImporter := Importer{Queries: q}
+	member, ok, err := txImporter.lookupUniqueMemberByName(ctx, bug.WorkspaceID, s.Name)
+	if err != nil {
+		return false, err
+	}
+	if !ok || member.UserID != user || projectaccess.IsGuestRole(member.Role) || (s.Schema == syndraBugV2 && (s.VerifiedMember != util.UUIDToString(user) || s.SyndraUserID == "")) {
+		return false, nil
+	}
+	vis, err := projectaccess.ForMember(ctx, q, member)
+	if err != nil {
+		return false, err
+	}
+	if !vis.CanSeeProject(bug.ProjectID) {
+		return false, nil
+	}
+	agent, err := q.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{WorkspaceID: bug.WorkspaceID, ID: expert})
+	if err != nil {
+		return false, err
+	}
+	shared, err := IsWorkspaceBugExpert(ctx, q, agent, bug.WorkspaceID)
+	if err != nil || !shared {
+		return false, err
+	}
+	grant, active, err := ManualRepair(ctx, q, bug)
+	if err != nil {
+		return false, err
+	}
+	if active && grant.MemberID == user && grant.AgentID == expert {
+		return true, nil
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return false, err
+	}
+	if err := q.StartManualBugRepair(ctx, db.StartManualBugRepairParams{
+		WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, AgentID: expert, MemberID: user, SourceScope: raw,
+	}); err != nil {
+		return false, err
+	}
+	if err := q.DeleteSyndraBranchWaitsForIssue(ctx, db.DeleteSyndraBranchWaitsForIssueParams{
+		WorkspaceID: bug.WorkspaceID, IssueID: bug.ID,
+	}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }

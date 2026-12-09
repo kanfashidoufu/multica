@@ -515,6 +515,12 @@ cleared_code_reviews AS (
 cleared_manual_repairs AS (
     DELETE FROM local_syndra_manual_repair WHERE issue_id IN (SELECT target.id FROM target)
 ),
+cleared_branch_waits AS (
+    DELETE FROM local_syndra_branch_wait WHERE issue_id IN (SELECT target.id FROM target)
+),
+cleared_branch_overrides AS (
+    DELETE FROM local_syndra_branch_override WHERE issue_id IN (SELECT target.id FROM target)
+),
 cleared_description_collab_state AS (
     DELETE FROM issue_description_collab_state WHERE issue_id IN (SELECT target.id FROM target)
 ),

@@ -28,13 +28,19 @@ func (e FeishuBranchEvidence) AllowsIssue(prefix string, unique bool) bool {
 	return len(refs) > 0 && !slices.ContainsFunc(refs, func(id string) bool { return id != e.IssueKey })
 }
 
-// A supplied ref is data, not natural-language consent. Without a discovered
-// candidate, it must have appeared as a complete ref in this verified turn.
+// A supplied ref is data, not natural-language consent. Discovered candidates
+// can be selected semantically; any other branch (such as master or hotfix/*)
+// must appear as a complete ref in the verified human message.
+func (e FeishuBranchEvidence) SupportsBranch(branch string, candidates []string) bool {
+	return e.supports(branch, candidates)
+}
+
 func (e FeishuBranchEvidence) supports(branch string, candidates []string) bool {
-	if len(candidates) > 0 {
-		return slices.Contains(candidates, branch)
+	if len(candidates) > 0 && slices.Contains(candidates, branch) {
+		return true
 	}
-	return slices.Contains(strings.FieldsFunc(e.UserText, func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune("，。；：“”「」（）`\"<>", r)
+	clean := strings.ReplaceAll(e.UserText, `\_`, "_")
+	return slices.Contains(strings.FieldsFunc(clean, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("，。；：“”「」（）`\"<>'[],()：:", r)
 	}), branch)
 }

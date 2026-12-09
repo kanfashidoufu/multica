@@ -1877,6 +1877,7 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	}
 	var created db.CreateCommentRow
 	var confirmedTicket db.Issue
+	var inlineBranchResult externalissue.BranchConfirmResult
 	var inlineDecision bool
 	var cancelledTicketTasks []db.AgentTaskQueue
 	insertComment := func(q *db.Queries) (db.CreateCommentRow, error) {
@@ -1885,8 +1886,16 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 			ticket, changed, applyErr := externalissue.ApplyBranchReply(r.Context(), q, issue, row.Comment())
 			if applyErr == nil && !changed && externalissue.IsInlineBranchCommand(req.Content) && externalissue.IsSyndraBug(issue) {
 				importer := h.syndraBranchImporter(q)
-				ticket, changed, applyErr = importer.ApplyInlineBranchReply(r.Context(), issue, row.Comment())
-				inlineDecision = ticket.ID.Valid
+				res, inlineErr := importer.ApplyInlineBranchReply(r.Context(), issue, row.Comment())
+				applyErr = inlineErr
+				if applyErr == nil && (res.Changed || len(res.Waiters) > 0) {
+					inlineBranchResult = res
+					inlineDecision = true
+					if res.LegacyTicket.ID.Valid {
+						ticket = res.LegacyTicket
+						changed = true
+					}
+				}
 			}
 			if applyErr != nil {
 				return row, applyErr
@@ -2008,6 +2017,10 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 		if len(cancelledTicketTasks) > 0 {
 			h.TaskService.BroadcastCancelledTasks(r.Context(), uuidToString(issue.WorkspaceID), cancelledTicketTasks)
 		}
+	}
+	if len(inlineBranchResult.Waiters) > 0 {
+		importer := h.syndraBranchImporter(h.Queries)
+		importer.ResumeBranchWaiters(r.Context(), inlineBranchResult.Waiters, inlineBranchResult.Scope, inlineBranchResult.Branch, pgtype.UUID{})
 	}
 
 	// A reply in a resolved thread re-opens it. Done after CreateComment commits

@@ -222,6 +222,12 @@ func (q *Queries) LockQueuedManualRepair(ctx context.Context, arg LockQueuedManu
 const startManualBugRepair = `-- name: StartManualBugRepair :exec
 INSERT INTO local_syndra_manual_repair(workspace_id,issue_id,member_id,agent_id,source_scope)
 VALUES ($1,$2,$3,$4,$5)
+ON CONFLICT (workspace_id, issue_id) DO UPDATE
+SET member_id = excluded.member_id,
+    agent_id = excluded.agent_id,
+    source_scope = excluded.source_scope,
+    reviews = '{}',
+    review_messages = '{}'
 `
 
 type StartManualBugRepairParams struct {

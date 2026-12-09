@@ -29,10 +29,10 @@ func branchRepoMatches(selector, repo string) bool {
 	return selector == "" || selector == repo || selector == path.Base(repo)
 }
 
-func (i *Importer) NotifyBranchWait(ctx context.Context, bug db.Issue, scope BranchScope, wakeID pgtype.UUID, issueKey string, replace bool, candidates []string) error {
-	// A repeated resolve must not re-prompt; the wakeup and the inbox item
-	// have the same lifetime key even if the first delivery attempt failed.
-	_, err := i.Queries.GetInboxItemInWorkspace(ctx, db.GetInboxItemInWorkspaceParams{WorkspaceID: bug.WorkspaceID, ID: wakeID})
+func (i *Importer) NotifyBranchWait(ctx context.Context, bug db.Issue, scope BranchScope, waitID pgtype.UUID, issueKey string, replace bool, candidates []string) error {
+	// A repeated resolve must not re-prompt; the wait row and the inbox item
+	// share the same lifetime key even if the first delivery attempt failed.
+	_, err := i.Queries.GetInboxItemInWorkspace(ctx, db.GetInboxItemInWorkspaceParams{WorkspaceID: bug.WorkspaceID, ID: waitID})
 	if err == nil {
 		return nil
 	}
@@ -51,15 +51,15 @@ func (i *Importer) NotifyBranchWait(ctx context.Context, bug db.Issue, scope Bra
 	if err != nil || !visible.CanSeeProject(bug.ProjectID) {
 		return err
 	}
-	verb := "默认"
+	action := "确认"
 	if replace {
-		verb = "更换默认"
+		action = "重新确认"
 	}
-	body := fmt.Sprintf("%s 需要确认 %s 的修复分支。直接告诉我用哪条就好，也可以在原 Bug 评论「%s %s 分支名」。", issueKey, scope.Repo, verb, scope.Repo)
+	body := fmt.Sprintf("%s 需要%s %s 的修复分支。直接回复分支名（或告诉我用哪条）即可，在飞书话题或原 Bug 评论区回复都会自动继续修复。", issueKey, action, scope.Repo)
 	if len(candidates) > 0 {
 		body += "\n候选：\n" + strings.Join(candidates, "\n")
 	}
-	item, err := i.Queries.CreateInboxItem(ctx, db.CreateInboxItemParams{ID: wakeID, WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, RecipientType: "member", RecipientID: memberID, Type: "agent_blocked", Severity: "action_required", Title: bug.Title, Body: util.StrToText(body), Details: []byte(`{"reason":"syndra_branch_confirmation"}`)})
+	item, err := i.Queries.CreateInboxItem(ctx, db.CreateInboxItemParams{ID: waitID, WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, RecipientType: "member", RecipientID: memberID, Type: "agent_blocked", Severity: "action_required", Title: bug.Title, Body: util.StrToText(body), Details: []byte(`{"reason":"syndra_branch_confirmation"}`)})
 	if isUniqueViolation(err, "inbox_item_pkey") {
 		return nil
 	}
@@ -68,6 +68,11 @@ func (i *Importer) NotifyBranchWait(ctx context.Context, bug db.Issue, scope Bra
 	}
 	i.publishInboxNew(item, bug.Status)
 	return nil
+}
+
+// SyndraBugOriginID computes the deterministic origin_id for an imported Syndra bug.
+func SyndraBugOriginID(env, entity, key string) pgtype.UUID {
+	return sourceOriginID(defaultBugProvider, env, firstNonEmpty(entity, "version_bug"), key)
 }
 
 // The immutable import origin, not an editable title, label or metadata flag,
@@ -81,7 +86,7 @@ func IsSyndraBug(bug db.Issue) bool {
 	}
 	return bug.OriginType.String == OriginType && json.Unmarshal(bug.Metadata, &m) == nil &&
 		m.Source == defaultBugProvider && m.Env != "" && m.Key != "" &&
-		bug.OriginID == sourceOriginID(m.Source, m.Env, firstNonEmpty(m.Entity, "version_bug"), m.Key)
+		bug.OriginID == SyndraBugOriginID(m.Env, m.Entity, m.Key)
 }
 
 // Optional middle argument is the canonical host/org/repo shown in the prompt.
@@ -147,25 +152,34 @@ func (i *Importer) RecoverClosedBranchTicket(ctx context.Context, ticket db.Issu
 	return ticket, tx.Commit(ctx)
 }
 
+type BranchConfirmResult struct {
+	Scope        BranchScope
+	Branch       string
+	Once         bool
+	Changed      bool
+	LegacyTicket db.Issue
+	Waiters      []db.LocalSyndraBranchWait
+}
+
 // ApplyInlineBranchReply runs in the transaction that inserted the original
-// human comment (which locks the bug). A live native wait binds the reply to a
-// real repository discovery. Never select a repository by candidate ordering.
-func (i *Importer) ApplyInlineBranchReply(ctx context.Context, bug db.Issue, c db.Comment) (db.Issue, bool, error) {
+// human comment (which locks the bug). It binds the reply to a real repository
+// discovery and persists the personal default without creating a separate task card.
+func (i *Importer) ApplyInlineBranchReply(ctx context.Context, bug db.Issue, c db.Comment) (BranchConfirmResult, error) {
 	if c.AuthorType != "member" || c.IssueID != bug.ID || c.WorkspaceID != bug.WorkspaceID || !IsInlineBranchCommand(c.Content) || !IsSyndraBug(bug) || bug.AssigneeType.String != "agent" {
-		return db.Issue{}, false, nil
+		return BranchConfirmResult{}, nil
 	}
 	if !bugAutomationEnrolled(bug.Metadata) {
 		_, active, err := ManualRepair(ctx, i.Queries, bug)
 		if err != nil || !active {
-			return db.Issue{}, false, err
+			return BranchConfirmResult{}, err
 		}
 	}
 	kind, repo, branch := inlineChoice(c.Content)
-	ticket, changed, err := i.applyBranchChoice(ctx, bug, c, kind, repo, branch, nil)
+	res, err := i.applyBranchChoice(ctx, bug, c, kind, false, repo, branch, nil, "issue_comment")
 	if errors.Is(err, errInlineNotAvailable) {
-		return db.Issue{}, false, nil
+		return BranchConfirmResult{}, nil
 	}
-	return ticket, changed, err
+	return res, err
 }
 
 var errInlineNotAvailable = errors.New("inline branch confirmation unavailable")
@@ -181,12 +195,18 @@ func branchOptionScope(scope BranchScope, ticket db.Issue) string {
 	return fmt.Sprintf("%s:%s:%d", scope.Marker(), ticket.ID.String(), ticket.Revision)
 }
 
+func personalBranchOptionScope(scope BranchScope, row db.LocalSyndraPersonalBranch) string {
+	return fmt.Sprintf("%s:%s:%s:%s:%d", scope.Marker(), row.Status, row.Branch, row.DecisionID, row.UpdatedAt.Time.UnixNano())
+}
+
 type branchWait struct {
 	BranchOption
-	ticket  db.Issue
-	scope   BranchScope
-	live    bool
-	restore *db.ListIssueWakeupsRow
+	scope        BranchScope
+	personal     *db.LocalSyndraPersonalBranch
+	hasWait      bool
+	legacyTicket db.Issue
+	liveLegacy   bool
+	restore      *db.ListIssueWakeupsRow
 }
 
 func branchCandidates(ticket db.Issue) []string {
@@ -242,12 +262,101 @@ func (i *Importer) branchWaits(ctx context.Context, bug db.Issue, user pgtype.UU
 	if !visible.CanSeeProject(bug.ProjectID) {
 		return nil, ErrBranchInput
 	}
+	targets := map[string]*branchWait{}
+	var scopeFailure error
+
+	// 1. Primary source: dedicated personal branch & wait tables (no separate task card).
+	waitRows, err := q.ListSyndraBranchWaitsForIssue(ctx, db.ListSyndraBranchWaitsForIssueParams{
+		WorkspaceID: ws.ID, IssueID: bug.ID, MemberID: user,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range waitRows {
+		if w.AgentID != bug.AssigneeID {
+			continue
+		}
+		row, err := q.GetSyndraPersonalBranchByScopeID(ctx, db.GetSyndraPersonalBranchByScopeIDParams{
+			WorkspaceID: ws.ID, ScopeID: w.ScopeID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		s := BranchScope{util.UUIDToString(ws.ID), row.SourceEnv, row.Repo, row.VersionID, util.UUIDToString(row.MemberID)}
+		if s.Member != util.UUIDToString(user) || s.ScopeID() != w.ScopeID {
+			continue
+		}
+		if !includeSatisfied && row.Status == "confirmed" && row.Branch != "" {
+			continue
+		}
+		current, err := i.BranchScope(ctx, bug, "https://"+s.Repo)
+		if errors.Is(err, ErrBranchInput) || err == nil && current != s {
+			scopeFailure = fmt.Errorf("%w: 这条等待和 Bug 现在的负责人、版本或试用资格不再匹配，需要专家重新核对。", ErrBranchInput)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		rowCopy := row
+		opt := BranchOption{
+			Repo:       s.Repo,
+			Candidates: DecodeBranchCandidates(row.Candidates),
+			Scope:      personalBranchOptionScope(s, row),
+		}
+		if row.Status == "confirmed" {
+			opt.Default = row.Branch
+		}
+		targets[s.Repo] = &branchWait{BranchOption: opt, scope: s, personal: &rowCopy, hasWait: true}
+	}
+
+	// When the caller explicitly targets a Bug/repo (for replace or one-off
+	// override), expose confirmed personal defaults for this member + version too.
+	if includeSatisfied {
+		var meta struct {
+			Env     string `json:"sync_source_env"`
+			Version int64  `json:"bug_version_id"`
+		}
+		if json.Unmarshal(bug.Metadata, &meta) == nil && meta.Env != "" && meta.Version > 0 {
+			rows, err := q.ListSyndraPersonalBranchesForMemberVersion(ctx, db.ListSyndraPersonalBranchesForMemberVersionParams{
+				WorkspaceID: ws.ID, SourceEnv: strings.TrimSpace(meta.Env), VersionID: meta.Version, MemberID: user,
+			})
+			if err != nil {
+				return nil, err
+			}
+			for _, row := range rows {
+				if _, exists := targets[row.Repo]; exists {
+					continue
+				}
+				s := BranchScope{util.UUIDToString(ws.ID), row.SourceEnv, row.Repo, row.VersionID, util.UUIDToString(row.MemberID)}
+				current, err := i.BranchScope(ctx, bug, "https://"+s.Repo)
+				if errors.Is(err, ErrBranchInput) || err == nil && current != s {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				rowCopy := row
+				opt := BranchOption{
+					Repo:       s.Repo,
+					Candidates: DecodeBranchCandidates(row.Candidates),
+					Scope:      personalBranchOptionScope(s, row),
+				}
+				if row.Status == "confirmed" {
+					opt.Default = row.Branch
+				}
+				targets[s.Repo] = &branchWait{BranchOption: opt, scope: s, personal: &rowCopy}
+			}
+		}
+	}
+
+	// 2. Legacy compatibility: still honor in-flight issue_wakeup branch waits created before migration.
 	waits, err := q.ListIssueWakeups(ctx, db.ListIssueWakeupsParams{WorkspaceID: ws.ID, IssueID: bug.ID, AgentIds: []pgtype.UUID{bug.AssigneeID}})
 	if err != nil {
 		return nil, err
 	}
-	targets := map[string]*branchWait{}
-	var scopeFailure error
 	for _, w := range waits {
 		if w.DisabledAt.Valid || w.TimedOutAt.Valid || w.PausedReason.Valid || w.ExpiresAt.Valid && !w.ExpiresAt.Time.After(time.Now()) || w.AgentID != bug.AssigneeID || w.CreatedBy != user || !strings.HasPrefix(w.Instruction, BranchWaitInstruction) {
 			continue
@@ -271,13 +380,15 @@ func (i *Importer) branchWaits(ctx context.Context, bug db.Issue, user pgtype.UU
 		if !ok || !visible.CanSeeProject(ticket.ProjectID) || s.Member != util.UUIDToString(user) || w.Instruction != BranchWaitInstruction+s.Marker() {
 			continue
 		}
+		if _, exists := targets[s.Repo]; exists {
+			continue
+		}
 		if !w.Enabled {
 			var m map[string]json.RawMessage
 			if ticket.Status != "done" || !w.LastTaskID.Valid || !w.SourceTaskID.Valid || w.Kind != "event" || w.Mode != "once" || json.Unmarshal(ticket.Metadata, &m) != nil || m[BranchDecisionKey] != nil {
 				continue
 			}
 		} else if !includeSatisfied && ticket.Status == "done" {
-			// An already satisfied repository is not another pending choice.
 			var m map[string]json.RawMessage
 			if json.Unmarshal(ticket.Metadata, &m) == nil && m[BranchDecisionKey] != nil {
 				continue
@@ -293,7 +404,7 @@ func (i *Importer) branchWaits(ctx context.Context, bug db.Issue, user pgtype.UU
 		}
 		k := s.Repo
 		if targets[k] == nil {
-			targets[k] = &branchWait{BranchOption: BranchOption{Repo: s.Repo, Candidates: branchCandidates(ticket), Scope: branchOptionScope(s, ticket)}, ticket: ticket, scope: s}
+			targets[k] = &branchWait{BranchOption: BranchOption{Repo: s.Repo, Candidates: branchCandidates(ticket), Scope: branchOptionScope(s, ticket)}, legacyTicket: ticket, scope: s}
 			if includeSatisfied && ticket.Status == "done" {
 				def, _, err := ConfirmedBranch(ctx, q, ticket, s)
 				if err != nil {
@@ -303,9 +414,10 @@ func (i *Importer) branchWaits(ctx context.Context, bug db.Issue, user pgtype.UU
 			}
 		}
 		if w.Enabled {
-			targets[k].live = true
+			targets[k].liveLegacy = true
 		} else {
-			targets[k].restore = &w
+			wCopy := w
+			targets[k].restore = &wCopy
 		}
 	}
 	if len(targets) == 0 && scopeFailure != nil {
@@ -331,29 +443,30 @@ func (i *Importer) FeishuBranchOptions(ctx context.Context, bug db.Issue, user p
 	return out, nil
 }
 
-func (i *Importer) ApplyFeishuBranchChoice(ctx context.Context, bug db.Issue, c db.Comment, replace bool, repo, branch string, evidence *FeishuBranchEvidence) (db.Issue, bool, error) {
+func (i *Importer) ApplyFeishuBranchChoice(ctx context.Context, bug db.Issue, c db.Comment, replace, once bool, repo, branch string, evidence *FeishuBranchEvidence) (BranchConfirmResult, error) {
 	if evidence == nil {
 		evidence = &FeishuBranchEvidence{}
 	}
 	if !ValidBranch(branch) || repo == "" {
-		return db.Issue{}, false, ErrBranchInput
+		return BranchConfirmResult{}, ErrBranchInput
 	}
 	kind := "默认"
 	if replace {
 		kind = "更换默认"
 	}
-	return i.applyBranchChoice(ctx, bug, c, kind, repo, branch, evidence)
+	return i.applyBranchChoice(ctx, bug, c, kind, once, repo, branch, evidence, "feishu")
 }
-func (i *Importer) applyBranchChoice(ctx context.Context, bug db.Issue, c db.Comment, kind, repo, branch string, evidence *FeishuBranchEvidence) (db.Issue, bool, error) {
+
+func (i *Importer) applyBranchChoice(ctx context.Context, bug db.Issue, c db.Comment, kind string, once bool, repo, branch string, evidence *FeishuBranchEvidence, source string) (BranchConfirmResult, error) {
 	if c.AuthorType != "member" || c.IssueID != bug.ID || c.WorkspaceID != bug.WorkspaceID {
-		return db.Issue{}, false, ErrBranchInput
+		return BranchConfirmResult{}, ErrBranchInput
 	}
-	waits, err := i.branchWaits(ctx, bug, c.AuthorID, repo != "")
+	waits, err := i.branchWaits(ctx, bug, c.AuthorID, repo != "" || once || kind == "更换默认")
 	if err != nil {
-		return db.Issue{}, false, err
+		return BranchConfirmResult{}, err
 	}
 	if kind == "" {
-		return db.Issue{}, false, fmt.Errorf("%w: 分支名没有读完整，可以把完整名字发我吗？", ErrBranchInput)
+		return BranchConfirmResult{}, fmt.Errorf("%w: 分支名没有读完整，可以把完整名字发我吗？", ErrBranchInput)
 	}
 	var chosen *branchWait
 	var known []string
@@ -363,39 +476,103 @@ func (i *Importer) applyBranchChoice(ctx context.Context, bug db.Issue, c db.Com
 			continue
 		}
 		if chosen != nil {
-			return db.Issue{}, false, fmt.Errorf("%w: 有多个仓库在等，你指的是 %s 还是 %s？", ErrBranchInput, chosen.Repo, w.Repo)
+			return BranchConfirmResult{}, fmt.Errorf("%w: 有多个仓库在等，你指的是 %s 还是 %s？", ErrBranchInput, chosen.Repo, w.Repo)
 		}
 		chosen = w
 	}
 	if chosen == nil {
 		if len(known) > 0 {
-			return db.Issue{}, false, fmt.Errorf("%w: 这单正在等 %s 的分支，你想选的是哪个？", ErrBranchInput, strings.Join(known, "、"))
+			return BranchConfirmResult{}, fmt.Errorf("%w: 这单正在等 %s 的分支，你想选的是哪个？", ErrBranchInput, strings.Join(known, "、"))
 		}
-		return db.Issue{}, false, fmt.Errorf("%w: 目前没找到这个账号在这单上待确认的分支，我不能替其他负责人选择。", ErrBranchInput)
+		return BranchConfirmResult{}, fmt.Errorf("%w: 目前没找到这个账号在这单上待确认的分支，我不能替其他负责人选择。", ErrBranchInput)
 	}
 	q := i.Queries
-	target, targetScope, live, restore := chosen.ticket, chosen.scope, chosen.live, chosen.restore
-	locked, err := q.LockIssueForDescriptionUpdate(ctx, db.LockIssueForDescriptionUpdateParams{ID: target.ID, WorkspaceID: bug.WorkspaceID})
-	if err != nil {
-		return db.Issue{}, false, err
-	}
-	if s, ok := choiceTicket(locked); !ok || s != targetScope || locked.Status == "cancelled" {
-		return db.Issue{}, false, ErrBranchInput
-	}
+	targetScope := chosen.scope
 	if evidence != nil {
-		candidates := branchCandidates(locked)
-		if evidence.SourceTaskID.Valid && (evidence.Scope != branchOptionScope(targetScope, locked) || !evidence.supports(branch, candidates)) || !evidence.SourceTaskID.Valid && len(candidates) > 0 && !slices.Contains(candidates, branch) {
-			return db.Issue{}, false, fmt.Errorf("%w: 还不能把这条消息唯一对应到这个分支。请和本人核对具体候选，不要报告已确认。", ErrBranchInput)
+		candidates := chosen.Candidates
+		if evidence.SourceTaskID.Valid && (evidence.Scope != chosen.Scope || !evidence.supports(branch, candidates)) {
+			return BranchConfirmResult{}, fmt.Errorf("%w: 还不能把这条消息唯一对应到这个分支。请和本人核对具体候选，不要报告已确认。", ErrBranchInput)
+		}
+		if !evidence.SourceTaskID.Valid && len(candidates) > 0 && !slices.Contains(candidates, branch) && !evidence.supports(branch, candidates) {
+			return BranchConfirmResult{}, fmt.Errorf("%w: 还不能把这条消息唯一对应到这个分支。请和本人核对具体候选，不要报告已确认。", ErrBranchInput)
 		}
 	}
-	updated, changed, err := saveBranchReceipt(ctx, q, locked, c, kind, branch)
-	if err != nil || !changed || live || restore == nil {
-		return updated, changed, err
+
+	res := BranchConfirmResult{Scope: targetScope, Branch: branch, Once: once}
+	if once {
+		if _, err := ConfirmBugOverrideInTx(ctx, q, bug, targetScope, branch, util.UUIDToString(c.ID), c.ID); err != nil {
+			return BranchConfirmResult{}, err
+		}
+		res.Changed = true
+		res.Waiters = []db.LocalSyndraBranchWait{{
+			WorkspaceID: bug.WorkspaceID, ScopeID: targetScope.ScopeID(), IssueID: bug.ID,
+			AgentID: bug.AssigneeID, MemberID: c.AuthorID, Repo: targetScope.Repo,
+		}}
+		return res, nil
 	}
-	// A manual "done" on an old ticket could consume its condition before any
-	// receipt existed. Give the verified reply one fresh native condition; the
-	// scheduler rechecks invocation/project access and coalesces waiting runs.
-	_, err = q.CreateIssueWakeup(ctx, db.CreateIssueWakeupParams{ID: dbid.NewV7(), WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, AgentID: bug.AssigneeID, CreatedBy: c.AuthorID, Instruction: restore.Instruction,
-		Kind: "event", Mode: "once", EventTypes: restore.EventTypes, Condition: restore.Condition, Timezone: restore.Timezone, NextFireAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}})
-	return updated, changed, err
+
+	// Check existing personal default before overwriting unless explicitly replacing.
+	wsID, err := util.ParseUUID(targetScope.Workspace)
+	if err != nil {
+		return BranchConfirmResult{}, err
+	}
+	existingRow, getErr := q.LockSyndraPersonalBranch(ctx, db.LockSyndraPersonalBranchParams{
+		WorkspaceID: wsID, SourceEnv: targetScope.Env, Repo: targetScope.Repo, VersionID: targetScope.Version, MemberID: c.AuthorID,
+	})
+	if getErr != nil && !errors.Is(getErr, pgx.ErrNoRows) {
+		return BranchConfirmResult{}, getErr
+	}
+	if getErr == nil && existingRow.Status == "confirmed" && existingRow.Branch != "" && kind != "更换默认" {
+		if existingRow.Branch == branch {
+			waiters, wErr := q.DeleteSyndraBranchWaitsByScope(ctx, db.DeleteSyndraBranchWaitsByScopeParams{
+				WorkspaceID: wsID, ScopeID: targetScope.ScopeID(),
+			})
+			if wErr != nil {
+				return BranchConfirmResult{}, wErr
+			}
+			res.Waiters = waiters
+			return res, nil
+		}
+		return BranchConfirmResult{}, fmt.Errorf("%w: 已有个人默认分支 %s，请说明要更换默认分支", ErrBranchInput, existingRow.Branch)
+	}
+
+	_, waiters, err := ConfirmPersonalBranchInTx(ctx, q, targetScope, branch, chosen.Candidates, util.UUIDToString(c.ID), source, bug.ID, c.ID)
+	if err != nil {
+		return BranchConfirmResult{}, err
+	}
+	res.Changed = true
+	res.Waiters = waiters
+	// Always ensure the current bug resumes if it was waiting via legacy wakeup or
+	// had not yet inserted a local_syndra_branch_wait row.
+	if !slices.ContainsFunc(res.Waiters, func(w db.LocalSyndraBranchWait) bool { return w.IssueID == bug.ID }) {
+		res.Waiters = append(res.Waiters, db.LocalSyndraBranchWait{
+			WorkspaceID: bug.WorkspaceID, ScopeID: targetScope.ScopeID(), IssueID: bug.ID,
+			AgentID: bug.AssigneeID, MemberID: c.AuthorID, Repo: targetScope.Repo,
+		})
+	}
+
+	// Keep legacy anchor ticket consistent if one existed from before upgrade.
+	if chosen.legacyTicket.ID.Valid {
+		locked, err := q.LockIssueForDescriptionUpdate(ctx, db.LockIssueForDescriptionUpdateParams{ID: chosen.legacyTicket.ID, WorkspaceID: bug.WorkspaceID})
+		if err != nil {
+			return BranchConfirmResult{}, err
+		}
+		if s, ok := choiceTicket(locked); ok && s == targetScope && locked.Status != "cancelled" {
+			updated, changed, err := saveBranchReceipt(ctx, q, locked, c, kind, branch)
+			if err != nil {
+				return BranchConfirmResult{}, err
+			}
+			if changed {
+				res.LegacyTicket = updated
+			}
+			if !chosen.liveLegacy && chosen.restore != nil {
+				_, err = q.CreateIssueWakeup(ctx, db.CreateIssueWakeupParams{ID: dbid.NewV7(), WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, AgentID: bug.AssigneeID, CreatedBy: c.AuthorID, Instruction: chosen.restore.Instruction,
+					Kind: "event", Mode: "once", EventTypes: chosen.restore.EventTypes, Condition: chosen.restore.Condition, Timezone: chosen.restore.Timezone, NextFireAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}})
+				if err != nil {
+					return BranchConfirmResult{}, err
+				}
+			}
+		}
+	}
+	return res, nil
 }

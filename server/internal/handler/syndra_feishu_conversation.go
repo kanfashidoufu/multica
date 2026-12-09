@@ -179,6 +179,15 @@ func (h *Handler) branchChatOptions(ctx context.Context, t branchChatTurn, speci
 			ids = []pgtype.UUID{bug.ID}
 		}
 	} else {
+		// Primary source: dedicated local_syndra_branch_wait rows.
+		waitIDs, err := h.Queries.ListSyndraBranchWaitIssueIDsForMember(ctx, db.ListSyndraBranchWaitIssueIDsForMemberParams{
+			WorkspaceID: t.ws.ID, AgentID: t.inst.AgentID, MemberID: t.user,
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		ids = append(ids, waitIDs...)
+		// Legacy fallback: include any pre-upgrade issue_wakeup branch waits.
 		rows, err := h.DB.Query(ctx, `SELECT i.id FROM issue i JOIN issue_wakeup w ON w.issue_id=i.id AND w.workspace_id=i.workspace_id
 		WHERE i.workspace_id=$1 AND i.assignee_type='agent' AND i.assignee_id=$2 AND w.agent_id=$2 AND w.created_by=$3
 		AND i.status NOT IN ('done','cancelled') AND w.disabled_at IS NULL AND w.paused_reason IS NULL AND w.timed_out_at IS NULL
@@ -187,9 +196,14 @@ func (h *Handler) branchChatOptions(ctx context.Context, t branchChatTurn, speci
 		if err != nil {
 			return nil, false, err
 		}
-		ids, err = pgx.CollectRows(rows, pgx.RowTo[pgtype.UUID])
+		legacyIDs, err := pgx.CollectRows(rows, pgx.RowTo[pgtype.UUID])
 		if err != nil {
 			return nil, false, err
+		}
+		for _, lid := range legacyIDs {
+			if !slices.Contains(ids, lid) {
+				ids = append(ids, lid)
+			}
 		}
 	}
 	truncated := len(ids) > 50
@@ -279,7 +293,7 @@ func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Reques
 	}
 	var in struct {
 		Issue, Repo, Branch, Snapshot string
-		Replace                       bool
+		Replace, Once                 bool
 	}
 	in.Issue = r.URL.Query().Get("issue")
 	if r.Method != http.MethodGet {
@@ -333,7 +347,7 @@ func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Reques
 		bug, err := h.Queries.GetIssueByNumber(ctx, db.GetIssueByNumberParams{WorkspaceID: t.ws.ID, Number: int32(num)})
 		if err == nil {
 			c, err := h.Queries.GetCommentInWorkspace(ctx, db.GetCommentInWorkspaceParams{WorkspaceID: t.ws.ID, ID: feishuBranchCommentID(t.inst.ID, m.MessageID)})
-			if err == nil && c.IssueID == bug.ID && c.AuthorType == "member" && c.AuthorID == t.user && c.SourceTaskID == t.delivery.TaskID && !c.DeletedAt.Valid && c.Content == branchComment(in.Replace, in.Repo+" "+in.Branch) {
+			if err == nil && c.IssueID == bug.ID && c.AuthorType == "member" && c.AuthorID == t.user && c.SourceTaskID == t.delivery.TaskID && !c.DeletedAt.Valid && c.Content == branchComment(in.Replace, in.Once, in.Repo+" "+in.Branch) {
 				writeJSON(w, 200, map[string]any{"confirmed": true, "reply": "这条分支选择已经记录。"})
 				return
 			}
@@ -341,7 +355,7 @@ func (h *Handler) SyndraFeishuConversation(w http.ResponseWriter, r *http.Reques
 		writeError(w, 409, "候选或本轮消息已更新，请重新读取")
 		return
 	}
-	reply, err := h.recordFeishuBranch(ctx, engine.ResolvedInstallation{ID: t.inst.ID, WorkspaceID: t.ws.ID, AgentID: t.inst.AgentID, Active: true}, t.user, m.MessageID, t.ws, int32(num), in.Replace, in.Repo, in.Branch, e)
+	reply, err := h.recordFeishuBranch(ctx, engine.ResolvedInstallation{ID: t.inst.ID, WorkspaceID: t.ws.ID, AgentID: t.inst.AgentID, Active: true}, t.user, m.MessageID, t.ws, int32(num), in.Replace, in.Once, in.Repo, in.Branch, e)
 	if err != nil {
 		if errors.Is(err, errBranchChat) {
 			writeError(w, 409, "对话已更新，请根据最新的本人消息重新判断")

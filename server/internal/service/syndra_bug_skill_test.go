@@ -16,18 +16,21 @@ import (
 
 func TestSyndraFeishuBranchSkillHelper(t *testing.T) {
 	script := syndraSkillScript(t, "feishu-branch.sh")
+	type choiceReq struct {
+		Issue, Repo, Branch, Snapshot string
+		Replace, Once                 bool
+	}
+	seen := make(chan choiceReq, 4)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/issues/syndra-feishu-branches" || r.Header.Get("Authorization") != "Bearer mat_test_fixture" {
 			t.Error("wrong endpoint or task authorization")
 		}
 		if r.Method == "POST" {
-			var v struct {
-				Issue, Repo, Branch, Snapshot string
-				Replace                       bool
+			var got choiceReq
+			if json.NewDecoder(r.Body).Decode(&got) != nil || got.Issue != "QTB-1974" || got.Repo != "example.org/team/repo" || got.Branch != "feature/v3_一二期" || got.Snapshot != "turn-snapshot" {
+				t.Error("wrong choice payload", got)
 			}
-			if json.NewDecoder(r.Body).Decode(&v) != nil || v.Issue != "QTB-1974" || v.Repo != "example.org/team/repo" || v.Branch != "feature/v3_一二期" || v.Snapshot != "turn-snapshot" || !v.Replace {
-				t.Error("wrong choice payload")
-			}
+			seen <- got
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"ok":true}`))
@@ -37,10 +40,23 @@ func TestSyndraFeishuBranchSkillHelper(t *testing.T) {
 	t.Setenv("MULTICA_TOKEN", "mat_test_fixture")
 	t.Setenv(agent.TaskEnvFileEnv, "")
 	t.Setenv("MULTICA_SERVER_URL", srv.URL)
-	for _, args := range [][]string{{"options"}, {"replace", "QTB-1974", "example.org/team/repo", "feature/v3_一二期", "turn-snapshot"}} {
-		c := exec.Command("bash", append([]string{script}, args...)...)
+	for _, tc := range []struct {
+		args          []string
+		replace, once bool
+	}{
+		{[]string{"options"}, false, false},
+		{[]string{"replace", "QTB-1974", "example.org/team/repo", "feature/v3_一二期", "turn-snapshot"}, true, false},
+		{[]string{"override", "QTB-1974", "example.org/team/repo", "feature/v3_一二期", "turn-snapshot"}, false, true},
+	} {
+		c := exec.Command("bash", append([]string{script}, tc.args...)...)
 		if out, err := c.CombinedOutput(); err != nil || string(out) != `{"ok":true}` {
 			t.Fatalf("helper: %s, %v", out, err)
+		}
+		if tc.args[0] != "options" {
+			got := <-seen
+			if got.Replace != tc.replace || got.Once != tc.once {
+				t.Fatalf("%s: got replace=%v once=%v", tc.args[0], got.Replace, got.Once)
+			}
 		}
 	}
 	t.Setenv("MULTICA_TOKEN", "personal-test")
@@ -51,15 +67,17 @@ func TestSyndraFeishuBranchSkillHelper(t *testing.T) {
 
 func TestSyndraRepairHelper(t *testing.T) {
 	script := syndraSkillScript(t, "feishu-branch.sh")
+	seen := make(chan map[string]string, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/issues/syndra-feishu-repair" || r.Header.Get("Authorization") != "Bearer mat_test_fixture" {
 			t.Error("unexpected repair endpoint or actor")
 		}
 		if r.Method == "POST" {
 			var body map[string]string
-			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 2 || body["snapshot"] != "snap" || body["issue"] != "" && body["issue"] != "QTB-2206" {
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body["snapshot"] != "snap" || (body["issue"] != "" && body["issue"] != "QTB-2206") {
 				t.Error("unexpected repair arguments", body)
 			}
+			seen <- body
 		}
 		w.Write([]byte(`{"ok":true}`))
 	}))
@@ -67,9 +85,15 @@ func TestSyndraRepairHelper(t *testing.T) {
 	t.Setenv(agent.TaskEnvFileEnv, "")
 	t.Setenv("MULTICA_TOKEN", "mat_test_fixture")
 	t.Setenv("MULTICA_SERVER_URL", srv.URL)
-	for _, args := range [][]string{{"repair-context"}, {"repair", "snap"}, {"repair", "snap", "QTB-2206"}} {
+	for _, args := range [][]string{{"repair-context"}, {"repair", "snap"}, {"repair", "snap", "QTB-2206"}, {"followup", "snap", "QTB-2206"}} {
 		if out, err := exec.Command("bash", append([]string{script}, args...)...).CombinedOutput(); err != nil || string(out) != `{"ok":true}` {
 			t.Fatal(args, err, string(out))
+		}
+		if args[0] != "repair-context" {
+			got := <-seen
+			if args[0] == "followup" && got["mode"] != "followup" {
+				t.Fatal("missing followup mode", got)
+			}
 		}
 	}
 }

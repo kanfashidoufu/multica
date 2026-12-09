@@ -39,6 +39,16 @@ var ErrBranchInput = errors.New("invalid Syndra branch context")
 // Withdraw only this integration's waits. The importer holds the issue lock
 // while changing its source scope; unrelated user-created wakeups survive.
 func cancelBranchWaits(ctx context.Context, tx pgx.Tx, issue db.Issue, marker string) ([]db.AgentTaskQueue, error) {
+	q := db.New(tx)
+	if marker == "" {
+		if err := q.DeleteSyndraBranchWaitsForIssue(ctx, db.DeleteSyndraBranchWaitsForIssueParams{WorkspaceID: issue.WorkspaceID, IssueID: issue.ID}); err != nil {
+			return nil, err
+		}
+	} else if id, ok := scopeIDFromMarker(marker); ok {
+		if err := q.DeleteSyndraBranchWaitForIssueScope(ctx, db.DeleteSyndraBranchWaitForIssueScopeParams{WorkspaceID: issue.WorkspaceID, ScopeID: id, IssueID: issue.ID}); err != nil {
+			return nil, err
+		}
+	}
 	rows, err := tx.Query(ctx, `UPDATE issue_wakeup SET enabled=false,disabled_at=coalesce(disabled_at,now()),updated_at=now()
 		WHERE workspace_id=$1 AND issue_id=$2 AND system_rule IS NULL AND condition->>'type'='other_issue'
 		AND starts_with(instruction,$3) AND ($4='' OR instruction=$3||$4)
@@ -51,7 +61,6 @@ func cancelBranchWaits(ctx context.Context, tx pgx.Tx, issue db.Issue, marker st
 		return nil, err
 	}
 	var cancelled []db.AgentTaskQueue
-	q := db.New(tx)
 	for _, id := range ids {
 		if err := q.DiscardWakeupReceipts(ctx, id); err != nil {
 			return nil, err
@@ -63,6 +72,19 @@ func cancelBranchWaits(ctx context.Context, tx pgx.Tx, issue db.Issue, marker st
 		cancelled = append(cancelled, tasks...)
 	}
 	return cancelled, nil
+}
+
+func scopeIDFromMarker(marker string) (pgtype.UUID, bool) {
+	raw, ok := strings.CutPrefix(marker, "[syndra-branch:")
+	if !ok {
+		return pgtype.UUID{}, false
+	}
+	raw, ok = strings.CutSuffix(raw, "]")
+	if !ok {
+		return pgtype.UUID{}, false
+	}
+	id, err := util.ParseUUID(raw)
+	return id, err == nil
 }
 
 func (i *Importer) EndBranchWait(ctx context.Context, issue db.Issue, scope BranchScope) error {
@@ -136,7 +158,231 @@ func (s BranchScope) origin() pgtype.UUID {
 	return sourceOriginID("multica:syndra:personal-branch:v1", "", "", string(data))
 }
 
+func (s BranchScope) ScopeID() pgtype.UUID { return s.origin() }
+
 func (s BranchScope) Marker() string { return "[syndra-branch:" + util.UUIDToString(s.origin()) + "]" }
+
+func EncodeBranchCandidates(candidates []string) []byte {
+	seen := make(map[string]struct{}, len(candidates))
+	clean := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if c == "" || !ValidBranch(c) {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		clean = append(clean, c)
+	}
+	raw, _ := json.Marshal(clean)
+	return raw
+}
+
+func DecodeBranchCandidates(raw []byte) []string {
+	var list []string
+	if json.Unmarshal(raw, &list) != nil {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, c := range list {
+		if ValidBranch(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// ResolveOrSeedPersonalBranch reads or initializes the personal version branch
+// decision in local_syndra_personal_branch without creating a separate task card.
+// Historical confirmed legacy tickets are transparently migrated on first read.
+func (i *Importer) ResolveOrSeedPersonalBranch(ctx context.Context, bug db.Issue, s BranchScope, candidates []string, missingDecision string) (db.LocalSyndraPersonalBranch, bool, error) {
+	wsID, err := util.ParseUUID(s.Workspace)
+	if err != nil {
+		return db.LocalSyndraPersonalBranch{}, false, err
+	}
+	memberID, err := util.ParseUUID(s.Member)
+	if err != nil {
+		return db.LocalSyndraPersonalBranch{}, false, err
+	}
+	encoded := EncodeBranchCandidates(candidates)
+	row, err := i.Queries.GetSyndraPersonalBranch(ctx, db.GetSyndraPersonalBranchParams{
+		WorkspaceID: wsID, SourceEnv: s.Env, Repo: s.Repo, VersionID: s.Version, MemberID: memberID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Read-only compatibility migration for previously confirmed legacy confirmation tickets.
+		if ticket, tErr := s.ExistingTicket(ctx, i.Queries, wsID); tErr == nil {
+			branch, receipt, cErr := ConfirmedBranch(ctx, i.Queries, ticket, s)
+			if cErr == nil && ticket.Status == "done" && branch == "" {
+				if recovered, rErr := i.RecoverClosedBranchTicket(ctx, ticket, s); rErr == nil {
+					ticket = recovered
+					branch, receipt, cErr = ConfirmedBranch(ctx, i.Queries, ticket, s)
+				}
+			}
+			legacyCandidates := branchCandidates(ticket)
+			if len(candidates) == 0 && len(legacyCandidates) > 0 {
+				encoded = EncodeBranchCandidates(legacyCandidates)
+			}
+			if cErr == nil && ticket.Status == "done" && branch != "" {
+				var commentID pgtype.UUID
+				if uid, pErr := util.ParseUUID(receipt); pErr == nil {
+					commentID = uid
+				}
+				seeded, sErr := i.Queries.ConfirmSyndraPersonalBranch(ctx, db.ConfirmSyndraPersonalBranchParams{
+					ScopeID: s.ScopeID(), WorkspaceID: wsID, SourceEnv: s.Env, Repo: s.Repo, VersionID: s.Version, MemberID: memberID,
+					Branch: branch, Candidates: encoded, DecisionID: receipt, DecisionSource: "legacy_ticket",
+					DecisionIssueID: ticket.ID, DecisionCommentID: commentID,
+				})
+				if sErr != nil {
+					return db.LocalSyndraPersonalBranch{}, false, sErr
+				}
+				row = seeded
+			} else {
+				seeded, sErr := i.Queries.UpsertSyndraPersonalBranchPending(ctx, db.UpsertSyndraPersonalBranchPendingParams{
+					ScopeID: s.ScopeID(), WorkspaceID: wsID, SourceEnv: s.Env, Repo: s.Repo, VersionID: s.Version, MemberID: memberID,
+					Candidates: encoded,
+				})
+				return seeded, false, sErr
+			}
+		} else if !errors.Is(tErr, pgx.ErrNoRows) {
+			return db.LocalSyndraPersonalBranch{}, false, tErr
+		} else {
+			seeded, sErr := i.Queries.UpsertSyndraPersonalBranchPending(ctx, db.UpsertSyndraPersonalBranchPendingParams{
+				ScopeID: s.ScopeID(), WorkspaceID: wsID, SourceEnv: s.Env, Repo: s.Repo, VersionID: s.Version, MemberID: memberID,
+				Candidates: encoded,
+			})
+			return seeded, false, sErr
+		}
+	} else if err != nil {
+		return db.LocalSyndraPersonalBranch{}, false, err
+	}
+
+	if row.Status == "confirmed" && missingDecision != "" && missingDecision == row.DecisionID {
+		reopened, rErr := i.Queries.ReopenSyndraPersonalBranch(ctx, db.ReopenSyndraPersonalBranchParams{
+			WorkspaceID: wsID, SourceEnv: s.Env, Repo: s.Repo, VersionID: s.Version, MemberID: memberID,
+			DecisionID: missingDecision, Candidates: encoded,
+		})
+		if errors.Is(rErr, pgx.ErrNoRows) {
+			return db.LocalSyndraPersonalBranch{}, false, fmt.Errorf("%w: decision changed; resolve again", ErrBranchInput)
+		}
+		return reopened, rErr == nil, rErr
+	}
+	if row.Status == "pending" && len(candidates) > 0 {
+		updated, uErr := i.Queries.UpsertSyndraPersonalBranchPending(ctx, db.UpsertSyndraPersonalBranchPendingParams{
+			ScopeID: s.ScopeID(), WorkspaceID: wsID, SourceEnv: s.Env, Repo: s.Repo, VersionID: s.Version, MemberID: memberID,
+			Candidates: encoded,
+		})
+		return updated, false, uErr
+	}
+	return row, false, nil
+}
+
+func (i *Importer) RegisterBranchWait(ctx context.Context, bug db.Issue, s BranchScope, agentID pgtype.UUID) (db.LocalSyndraBranchWait, error) {
+	memberID, err := util.ParseUUID(s.Member)
+	if err != nil {
+		return db.LocalSyndraBranchWait{}, err
+	}
+	return i.Queries.UpsertSyndraBranchWait(ctx, db.UpsertSyndraBranchWaitParams{
+		WaitID: dbid.NewV7(), WorkspaceID: bug.WorkspaceID, ScopeID: s.ScopeID(),
+		IssueID: bug.ID, AgentID: agentID, MemberID: memberID, Repo: s.Repo,
+	})
+}
+
+// ConfirmPersonalBranchInTx records a personal version default for s, clears
+// all waiters on that scope (including legacy issue_wakeup rules), and returns
+// the waiters so the caller can resume sibling bugs after commit.
+func ConfirmPersonalBranchInTx(ctx context.Context, q *db.Queries, s BranchScope, branch string, candidates []string, decisionID, source string, issueID, commentID pgtype.UUID) (db.LocalSyndraPersonalBranch, []db.LocalSyndraBranchWait, error) {
+	if !ValidBranch(branch) {
+		return db.LocalSyndraPersonalBranch{}, nil, fmt.Errorf("%w: invalid branch", ErrBranchInput)
+	}
+	wsID, err := util.ParseUUID(s.Workspace)
+	if err != nil {
+		return db.LocalSyndraPersonalBranch{}, nil, err
+	}
+	memberID, err := util.ParseUUID(s.Member)
+	if err != nil {
+		return db.LocalSyndraPersonalBranch{}, nil, err
+	}
+	if decisionID == "" {
+		if commentID.Valid {
+			decisionID = util.UUIDToString(commentID)
+		} else {
+			decisionID = util.UUIDToString(dbid.NewV7())
+		}
+	}
+	row, err := q.ConfirmSyndraPersonalBranch(ctx, db.ConfirmSyndraPersonalBranchParams{
+		ScopeID: s.ScopeID(), WorkspaceID: wsID, SourceEnv: s.Env, Repo: s.Repo, VersionID: s.Version, MemberID: memberID,
+		Branch: branch, Candidates: EncodeBranchCandidates(candidates), DecisionID: decisionID, DecisionSource: source,
+		DecisionIssueID: issueID, DecisionCommentID: commentID,
+	})
+	if err != nil {
+		return db.LocalSyndraPersonalBranch{}, nil, err
+	}
+	waiters, err := q.DeleteSyndraBranchWaitsByScope(ctx, db.DeleteSyndraBranchWaitsByScopeParams{
+		WorkspaceID: wsID, ScopeID: s.ScopeID(),
+	})
+	return row, waiters, err
+}
+
+func ConfirmBugOverrideInTx(ctx context.Context, q *db.Queries, bug db.Issue, s BranchScope, branch, decisionID string, commentID pgtype.UUID) (db.LocalSyndraBranchOverride, error) {
+	if !ValidBranch(branch) {
+		return db.LocalSyndraBranchOverride{}, fmt.Errorf("%w: invalid branch", ErrBranchInput)
+	}
+	memberID, err := util.ParseUUID(s.Member)
+	if err != nil {
+		return db.LocalSyndraBranchOverride{}, err
+	}
+	if decisionID == "" {
+		if commentID.Valid {
+			decisionID = util.UUIDToString(commentID)
+		} else {
+			decisionID = util.UUIDToString(dbid.NewV7())
+		}
+	}
+	row, err := q.UpsertSyndraBranchOverride(ctx, db.UpsertSyndraBranchOverrideParams{
+		WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, ScopeID: s.ScopeID(), MemberID: memberID,
+		Branch: branch, DecisionID: decisionID, DecisionCommentID: commentID,
+	})
+	if err != nil {
+		return db.LocalSyndraBranchOverride{}, err
+	}
+	err = q.DeleteSyndraBranchWaitForIssueScope(ctx, db.DeleteSyndraBranchWaitForIssueScopeParams{
+		WorkspaceID: bug.WorkspaceID, ScopeID: s.ScopeID(), IssueID: bug.ID,
+	})
+	return row, err
+}
+
+// ResumeBranchWaiters enqueues continuation runs for bugs that were waiting on
+// this personal branch scope (excluding excludeIssueID when the current issue
+// run is continuing immediately in-place).
+func (i *Importer) ResumeBranchWaiters(ctx context.Context, waiters []db.LocalSyndraBranchWait, s BranchScope, branch string, excludeIssueID pgtype.UUID) {
+	if i.IssueService == nil || i.IssueService.TaskService == nil {
+		return
+	}
+	handoff := fmt.Sprintf("负责人已确认仓库 %s 的版本分支 %s。请重新核对当前分支决定并直接继续修复、验证与评审。", s.Repo, branch)
+	seen := map[pgtype.UUID]struct{}{}
+	for _, w := range waiters {
+		if excludeIssueID.Valid && w.IssueID == excludeIssueID {
+			continue
+		}
+		if _, dup := seen[w.IssueID]; dup {
+			continue
+		}
+		seen[w.IssueID] = struct{}{}
+		bug, err := i.Queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{ID: w.IssueID, WorkspaceID: w.WorkspaceID})
+		if err != nil || bug.Status == "done" || bug.Status == "cancelled" || bug.AssigneeType.String != "agent" || bug.AssigneeID != w.AgentID {
+			continue
+		}
+		current, err := i.BranchScope(ctx, bug, "https://"+s.Repo)
+		if err != nil || current != s {
+			continue
+		}
+		if _, err := i.IssueService.TaskService.EnqueueTaskForIssueWithHandoff(ctx, bug, handoff, w.MemberID); err != nil && !errors.Is(err, service.ErrDuplicatePendingTask) {
+			i.warn("resume branch waiter failed", "issue_id", util.UUIDToString(bug.ID), "repo", s.Repo, "error", err)
+		}
+	}
+}
 
 // ExistingTicket reads an already established branch scope without creating or waking an issue.
 func (s BranchScope) ExistingTicket(ctx context.Context, q *db.Queries, ws pgtype.UUID) (db.Issue, error) {
@@ -363,6 +609,19 @@ func saveBranchReceipt(ctx context.Context, q *db.Queries, current db.Issue, c d
 		return current, false, err
 	}
 	updated, err := q.UpdateIssueStatus(ctx, db.UpdateIssueStatusParams{ID: current.ID, WorkspaceID: current.WorkspaceID, Status: "done"})
+	if err == nil {
+		if scope, ok := choiceTicket(current); ok {
+			if wsID, e1 := util.ParseUUID(scope.Workspace); e1 == nil {
+				if memberID, e2 := util.ParseUUID(scope.Member); e2 == nil {
+					_, _ = q.ConfirmSyndraPersonalBranch(ctx, db.ConfirmSyndraPersonalBranchParams{
+						ScopeID: scope.ScopeID(), WorkspaceID: wsID, SourceEnv: scope.Env, Repo: scope.Repo, VersionID: scope.Version, MemberID: memberID,
+						Branch: branch, Candidates: EncodeBranchCandidates(branchCandidates(current)), DecisionID: util.UUIDToString(c.ID),
+						DecisionSource: "legacy_ticket", DecisionIssueID: c.IssueID, DecisionCommentID: c.ID,
+					})
+				}
+			}
+		}
+	}
 	return updated, true, err
 }
 

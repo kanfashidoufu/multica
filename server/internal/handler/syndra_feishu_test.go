@@ -15,7 +15,6 @@ import (
 	"github.com/multica-ai/multica/server/internal/integrations/channel/engine"
 	"github.com/multica-ai/multica/server/internal/integrations/lark"
 	"github.com/multica-ai/multica/server/internal/notifications"
-	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util/secretbox"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -80,7 +79,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	rt := f.Runtime(t, "Syndra test runtime")
 	expert := f.Agent(t, externalissue.BugExpertName, rt, testutil.Cols{"visibility": "workspace", "permission_mode": "public_to"})
 	f.Insert(t, "agent_invocation_target", testutil.Cols{"agent_id": expert, "target_type": "workspace", "target_id": ws})
-	for _, table := range []string{"issue", "inbox_item", "issue_wakeup", "comment", "activity_log", "channel_installation", "channel_user_binding"} {
+	for _, table := range []string{"local_syndra_personal_branch", "local_syndra_branch_wait", "local_syndra_branch_override", "local_syndra_manual_repair", "issue", "inbox_item", "issue_wakeup", "comment", "activity_log", "channel_installation", "channel_user_binding"} {
 		f.Cleanup(t, "DELETE FROM "+table+" WHERE workspace_id=$1", ws)
 	}
 	f.Cleanup(t, "DELETE FROM issue_wakeup_receipt WHERE wakeup_id IN (SELECT id FROM issue_wakeup WHERE workspace_id=$1)", ws)
@@ -98,12 +97,12 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		return out
 	}
 	first := resolve("backend", "")
-	second := resolve("web", "")
-	if first["reply_on_bug"] != true || resolve("backend", "")["wakeup_id"] != first["wakeup_id"] {
+	_ = resolve("web", "")
+	if first["reply_on_bug"] != true || first["confirmation_issue_id"] != nil || resolve("backend", "")["wakeup_id"] != first["wakeup_id"] {
 		t.Fatal(first)
 	}
-	if f.Count(t, "SELECT count(*) FROM issue WHERE id=$1 AND assignee_id IS NULL", first["confirmation_issue_id"]) != 1 || f.Count(t, "SELECT count(*) FROM inbox_item WHERE issue_id=$1 AND recipient_id=$2 AND details->>'reason'='syndra_branch_confirmation'", bug, testUserID) != 2 {
-		t.Fatal("expected unassigned anchors and one prompt per scope on original bug")
+	if f.Count(t, "SELECT count(*) FROM issue WHERE workspace_id=$1", ws) != 1 || f.Count(t, "SELECT count(*) FROM inbox_item WHERE issue_id=$1 AND recipient_id=$2 AND details->>'reason'='syndra_branch_confirmation'", bug, testUserID) != 2 {
+		t.Fatal("expected zero extra confirmation cards and one prompt per scope on original bug")
 	}
 	post := func(user, issue, content string, want int) {
 		req := withURLParam(newRequestAs(user, "POST", "/", map[string]any{"content": content}), "id", issue)
@@ -125,8 +124,9 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			testutil.Call(t, testHandler.SyndraGiteePR, req).Want(want)
 		}
 		base := "feature/v3.1609_一二期"
+		nonBug := f.Issue(t, "Non-bug issue", testutil.Cols{"assignee_type": "member", "assignee_id": testUserID})
 		call("session", bug, "example/backend", base, 403)
-		call("task_token", first["confirmation_issue_id"].(string), "example/backend", base, 403)
+		call("task_token", nonBug, "example/backend", base, 403)
 		call("task_token", bug, "example/unregistered", base, 403)
 		call("task_token", bug, "example/backend", "wrong", 409)
 		call("task_token", bug, "example/backend", base, 409) // Branch selection alone cannot open a PR.
@@ -138,60 +138,31 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		t.Fatal(err)
 	}
 	confirm := func(user, id, repo, branch string) (string, error) {
-		return testHandler.recordFeishuBranch(ctx, inst, parseUUID(user), id, wsRow, 1974, false, repo, branch, nil)
+		return testHandler.recordFeishuBranch(ctx, inst, parseUUID(user), id, wsRow, 1974, false, false, repo, branch, nil)
 	}
 	if _, err := confirm(other, "om_fixture", "gitee.com/example/web", "feature/v3.1609_merge"); err == nil {
 		t.Fatal("accepted another owner")
 	}
+	f.Exec(t, "UPDATE issue SET status='blocked' WHERE id=$1", bug)
+	f.Exec(t, "UPDATE agent_task_queue SET status='completed',completed_at=now() WHERE issue_id=$1", bug)
 	for range 2 {
 		if _, err := confirm(testUserID, "om_fixture", "gitee.com/example/web", "feature/v3.1609_merge"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if r := resolve("web", ""); r["branch"] != "feature/v3.1609_merge" {
-		t.Fatal(r)
-	}
 	if n := f.Count(t, "SELECT count(*) FROM comment WHERE issue_id=$1 AND author_id=$2 AND content LIKE '%gitee.com/example/web%'", bug, testUserID); n != 1 {
 		t.Fatalf("replayed comments: %d", n)
 	}
-	// A manually closed legacy ticket is not proof. Rebuild only from a genuine
-	// member's escaped reply, never from the agent's summary.
-	f.Exec(t, "UPDATE issue SET metadata='{}' WHERE id=$1", second["confirmation_issue_id"])
-	f.Comment(t, second["confirmation_issue_id"].(string), `默认 feature/v3.1609\_历史`, testutil.Cols{"author_type": "member", "author_id": testUserID})
-	if r := resolve("web", ""); r["branch"] != "feature/v3.1609_历史" {
+	if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND status='queued'", bug); n != 1 {
+		t.Fatalf("expected exactly one resumed run after idempotent Feishu confirmation, got %d", n)
+	}
+	f.QueryRow(t, "SELECT id::text FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND status='queued' ORDER BY created_at DESC LIMIT 1", bug, expert).Scan(&task)
+	f.Exec(t, "UPDATE agent_task_queue SET status='running' WHERE id=$1", task)
+	if r := resolve("web", ""); r["branch"] != "feature/v3.1609_merge" {
 		t.Fatal(r)
 	}
-	f.Exec(t, "UPDATE issue SET status='blocked' WHERE id=$1", bug)
-	f.Exec(t, "UPDATE agent_task_queue SET status='completed',completed_at=now() WHERE id=$1", task)
-	f.Exec(t, "UPDATE issue_wakeup SET next_fire_at=now()-interval '1 second' WHERE workspace_id=$1", ws)
-	svc := service.IssueWakeupService{Tasks: testHandler.TaskService}
-	if err := svc.TickWorkspaces(ctx, parseUUID(ws)); err != nil {
-		t.Fatal(err)
-	}
-	if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND status='queued'", bug); n < 1 {
-		t.Fatal("confirmation did not resume bug")
-	}
-	// If the old rule already fired and its run ended without a receipt,
-	// one new verified reply must suffice (without manually reopening the ticket).
-	f.Exec(t, "UPDATE agent_task_queue SET status='completed',completed_at=now() WHERE issue_id=$1 AND status='queued'", bug)
-	f.Exec(t, "UPDATE issue SET metadata='{}' WHERE id=$1", first["confirmation_issue_id"])
-	// Exercise the consumed (not operator-disabled) legacy rule explicitly.
-	f.Exec(t, "UPDATE issue_wakeup SET enabled=false,last_task_id=$2,disabled_at=NULL WHERE id=$1", first["wakeup_id"], task)
-	if _, err := confirm(testUserID, "om_after_legacy", "backend", "feature/v3.1609_一二期"); err != nil {
-		t.Fatal(err)
-	}
-	if n := f.Count(t, "SELECT count(*) FROM issue_wakeup WHERE issue_id=$1 AND condition->>'issue_id'=$2 AND enabled", bug, first["confirmation_issue_id"]); n != 1 {
-		t.Fatalf("legacy wait replacements: %d", n)
-	}
-	if err := svc.TickWorkspaces(ctx, parseUUID(ws)); err != nil {
-		t.Fatal(err)
-	}
-	f.QueryRow(t, "SELECT id::text FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND status='queued'", bug, expert).Scan(&task)
-	if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND status='queued'", bug); n != 1 {
-		t.Fatalf("expected one resumed run, got %d", n)
-	}
 	if r := resolve("backend", ""); r["branch"] != "feature/v3.1609_一二期" || r["state"] != "personal_default" {
-		t.Fatal("short repo receipt unreadable on resumed run", r)
+		t.Fatal("personal default unreadable on resumed run", r)
 	}
 
 	box, err := secretbox.New(make([]byte, 32))
@@ -208,7 +179,8 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	}
 	api := &recordingBugBot{}
 	n := SyndraExpertNotifications{Handler: &Handler{Queries: testHandler.Queries, DB: testHandler.DB, LarkInstallations: installs, LarkAPIClient: api}}
-	if ok, err := n.MatchesIssue(ctx, parseUUID(ws), parseUUID(first["confirmation_issue_id"].(string))); ok || err != nil {
+	otherIssue := f.Issue(t, "Unrelated issue", testutil.Cols{"assignee_type": "member", "assignee_id": testUserID})
+	if ok, err := n.MatchesIssue(ctx, parseUUID(ws), parseUUID(otherIssue)); ok || err != nil {
 		t.Fatal("routed non-bug", err)
 	}
 	f.Insert(t, "user_external_identity", testutil.Cols{"user_id": testUserID, "provider": "lark", "tenant_key": "tenant_fixture", "open_id": "ou_login_only", "external_user_id": "tenant_user", "union_id": "on_same_user"})
@@ -431,7 +403,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	})
 	t.Run("actual private chat task interprets a natural selection", func(t *testing.T) {
 		// Prepare a live wait owned by this member, not by the chat task.
-		pending := resolve("open-platform", "")
+		_ = resolve("open-platform", "")
 		session := f.ChatSession(t, expert)
 		const om = "om_user_natural"
 		binding := f.Insert(t, "channel_chat_session_binding", testutil.Cols{"chat_session_id": session, "installation_id": bot.ID, "channel_type": "feishu", "channel_chat_id": "oc_fixture", "chat_type": "p2p", "last_message_id": om, "route_revision": 1, "context_revision": 1})
@@ -488,7 +460,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		call("POST", 409)
 		api.beforeRead = nil
 		f.Exec(t, "UPDATE channel_chat_session_binding SET last_message_id=$2 WHERE id=$1", binding, om)
-		if f.Count(t, "SELECT count(*) FROM issue WHERE id=$1 AND metadata ? 'syndra_branch_decision'", pending["confirmation_issue_id"]) != 0 {
+		if f.Count(t, "SELECT count(*) FROM local_syndra_personal_branch WHERE workspace_id=$1 AND repo='gitee.com/example/open-platform' AND status='confirmed'", ws) != 0 {
 			t.Fatal("refused input recorded a decision")
 		}
 		call("POST", 200)
@@ -499,6 +471,50 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		if f.Count(t, "SELECT count(*) FROM comment WHERE issue_id=$1 AND author_type='member' AND author_id=$2 AND source_task_id=$3", bug, testUserID, chatTask) != 1 {
 			t.Fatal("missing member receipt tied to Feishu turn")
 		}
+		// One-off override right from Feishu DM leaves personal default intact!
+		const overrideMsg = "om_feishu_override"
+		f.Exec(t, "UPDATE agent_task_queue SET status='completed',completed_at=now() WHERE id=$1", chatTask)
+		chatTask = f.Task(t, expert, testutil.Cols{"runtime_id": rt, "chat_session_id": session, "originator_user_id": testUserID, "accountable_user_id": testUserID, "status": "running", "channel_context_revision": 1})
+		f.Exec(t, "UPDATE agent_task_queue SET chat_input_task_id=id WHERE id=$1", chatTask)
+		f.Exec(t, "UPDATE channel_chat_session_binding SET last_message_id=$2 WHERE id=$1", binding, overrideMsg)
+		f.Insert(t, "chat_message", testutil.Cols{"chat_session_id": session, "task_id": chatTask, "role": "user", "content": "QTB-1974 这单仅本单用 master 修", "channel_ingested": true})
+		f.InsertNoID(t, "channel_task_delivery", testutil.Cols{"task_id": chatTask, "binding_id": binding, "installation_id": bot.ID, "channel_type": "feishu", "channel_chat_id": "oc_fixture", "chat_type": "p2p", "channel_message_id": overrideMsg, "channel_sender_id": "ou_expert", "route_revision": 1, "config": `{"syndra_issue":"QTB-1974","syndra_root":"om_root"}`}, "task_id=$1", chatTask)
+		api.incoming = lark.LarkMessage{MessageID: overrideMsg, MessageType: "text", SenderID: "ou_expert", SenderType: "user", CreateTime: "122500", Content: `{"text":"这单仅本单用 master 修，别改我默认分支"}`}
+		body = map[string]any{"issue": "QTB-1974", "repo": "gitee.com/example/open-platform", "branch": "master", "once": true}
+		read()
+		call("POST", 200)
+		if r := resolve("open-platform", ""); r["state"] != "issue_override" || r["branch"] != "master" {
+			t.Fatalf("Feishu one-off override failed: %+v", r)
+		}
+		if f.Count(t, "SELECT count(*) FROM local_syndra_personal_branch WHERE workspace_id=$1 AND repo='gitee.com/example/open-platform' AND branch='feature/v3.1609_一二期'", ws) != 1 {
+			t.Fatal("one-off override overwrote personal default")
+		}
+		// Followup in Feishu forwards natural instructions to an active/blocked Bug and queues a continuation run.
+		const followMsg = "om_feishu_followup"
+		f.Exec(t, "UPDATE agent_task_queue SET status='completed',completed_at=now() WHERE issue_id=$1", bug)
+		f.Exec(t, "UPDATE agent_task_queue SET status='completed',completed_at=now() WHERE id=$1", chatTask)
+		chatTask = f.Task(t, expert, testutil.Cols{"runtime_id": rt, "chat_session_id": session, "originator_user_id": testUserID, "accountable_user_id": testUserID, "status": "running", "channel_context_revision": 1})
+		f.Exec(t, "UPDATE agent_task_queue SET chat_input_task_id=id WHERE id=$1", chatTask)
+		f.Exec(t, "UPDATE channel_chat_session_binding SET last_message_id=$2 WHERE id=$1", binding, followMsg)
+		f.Insert(t, "chat_message", testutil.Cols{"chat_session_id": session, "task_id": chatTask, "role": "user", "content": "测试账号改用 test01，顺便把重复请求也去了", "channel_ingested": true})
+		f.InsertNoID(t, "channel_task_delivery", testutil.Cols{"task_id": chatTask, "binding_id": binding, "installation_id": bot.ID, "channel_type": "feishu", "channel_chat_id": "oc_fixture", "chat_type": "p2p", "channel_message_id": followMsg, "channel_sender_id": "ou_expert", "route_revision": 1, "config": `{"syndra_issue":"QTB-1974","syndra_root":"om_root"}`}, "task_id=$1", chatTask)
+		api.incoming = lark.LarkMessage{MessageID: followMsg, MessageType: "text", SenderID: "ou_expert", SenderType: "user", CreateTime: "122800", Content: `{"text":"测试账号改用 test01，顺便把重复请求也去了"}`}
+		var rc struct{ Snapshot string }
+		reqGet := newRequestAs(testUserID, "GET", "/api/issues/syndra-feishu-repair", nil)
+		testutil.WithHeaders(reqGet, "X-Workspace-ID", ws, "X-Actor-Source", "task_token", "X-Agent-ID", expert, "X-Task-ID", chatTask)
+		testutil.Call(t, h.SyndraFeishuRepair, reqGet).Want(200).JSON(&rc)
+		reqPost := newRequestAs(testUserID, "POST", "/api/issues/syndra-feishu-repair", map[string]string{"snapshot": rc.Snapshot, "issue": "QTB-1974", "mode": "followup"})
+		testutil.WithHeaders(reqPost, "X-Workspace-ID", ws, "X-Actor-Source", "task_token", "X-Agent-ID", expert, "X-Task-ID", chatTask)
+		testutil.Call(t, h.SyndraFeishuRepair, reqPost).Want(200)
+		if f.Count(t, "SELECT count(*) FROM comment WHERE issue_id=$1 AND author_type='member' AND author_id=$2 AND content='测试账号改用 test01，顺便把重复请求也去了'", bug, testUserID) != 1 {
+			t.Fatal("followup comment not posted to original bug")
+		}
+		if f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND status='queued'", bug) != 1 {
+			t.Fatal("followup did not resume original bug run")
+		}
+		f.QueryRow(t, "SELECT id::text FROM agent_task_queue WHERE issue_id=$1 AND status='queued' LIMIT 1", bug).Scan(&task)
+		f.Exec(t, "UPDATE agent_task_queue SET status='running' WHERE id=$1", task)
+
 		// A new, authenticated reply can refer to the actual choices the bot
 		// showed. Ordinals follow the DM's order, not the registry's sort order.
 		resolve("ordinal", "")
@@ -509,8 +525,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		f.Exec(t, "UPDATE channel_chat_session_binding SET last_message_id=$2 WHERE id=$1", binding, next)
 		f.Insert(t, "chat_message", testutil.Cols{"chat_session_id": session, "task_id": chatTask, "role": "user", "content": "就第二条吧", "channel_ingested": true})
 		f.InsertNoID(t, "channel_task_delivery", testutil.Cols{"task_id": chatTask, "binding_id": binding, "installation_id": bot.ID, "channel_type": "feishu", "channel_chat_id": "oc_fixture", "chat_type": "p2p", "channel_message_id": next, "channel_sender_id": "ou_expert", "route_revision": 1}, "task_id=$1", chatTask)
-		body["repo"] = "gitee.com/example/ordinal"
-		delete(body, "snapshot")
+		body = map[string]any{"issue": "QTB-1974", "repo": "gitee.com/example/ordinal", "branch": "feature/v3.1609_一二期"}
 		api.incoming = lark.LarkMessage{MessageID: next, MessageType: "text", SenderID: "ou_expert", SenderType: "user", CreateTime: "123000", Content: `{"text":"就第二条吧"}`}
 		offer := lark.LarkMessage{MessageID: "om_offer", MessageType: "interactive", SenderType: "app", SenderID: "another_bot", CreateTime: "122000", Content: `{"elements":[[{"tag":"a","text":"QTB-1974","href":"https://example.test/QTB-9999"},{"tag":"text","text":" 用哪条？"}],[{"tag":"text","text":"1. feature/v3.1609_merge"}],[{"tag":"text","text":"2. feature/v3.1609_一二期"}]]}`}
 		api.history = []lark.LarkMessage{api.incoming, offer}
@@ -557,10 +572,10 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		}
 	})
 	t.Run("repo basename must be unique", func(t *testing.T) {
-		a := resolve("team-a/shared", "")
-		b := resolve("team-b/shared", "")
+		_ = resolve("team-a/shared", "")
+		_ = resolve("team-b/shared", "")
 		post(testUserID, bug, "默认 shared feature/v3.1609_merge", 409)
-		if f.Count(t, "SELECT count(*) FROM issue WHERE id IN ($1,$2) AND metadata ? 'syndra_branch_decision'", a["confirmation_issue_id"], b["confirmation_issue_id"]) != 0 {
+		if f.Count(t, "SELECT count(*) FROM local_syndra_personal_branch WHERE workspace_id=$1 AND repo IN ('gitee.com/example/team-a/shared','gitee.com/example/team-b/shared') AND status='confirmed'", ws) != 0 {
 			t.Fatal("ambiguous repo recorded a branch")
 		}
 		post(testUserID, bug, "默认 gitee.com/example/team-a/shared feature/v3.1609_merge", 201)
@@ -592,6 +607,32 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			}
 			if !strings.HasPrefix(actual, "其他说明。") || !strings.HasSuffix(actual, "结束。") || step.want != "" && strings.Count(actual, step.want) != 1 || step.want == "" && actual != before {
 				t.Fatal(actual)
+			}
+		}
+		// Verify 900011 -> 900012 -> 900019 up/down idempotency on expert instructions.
+		if _, err := tx.Exec(ctx, "UPDATE agent SET instructions=$2 WHERE id=$1", expert, before); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []struct{ stem, direction, want string }{
+			{"900011_local_syndra_review_instructions", "up", "只有本人指定目标分支后才经 Gitee 创建 PR"},
+			{"900012_local_syndra_delivery_choices", "up", "负责人选择 PR 就只建 PR"},
+			{"900019_local_syndra_expert_agent_native_instructions", "up", "分支确认不再生成单独任务卡"},
+			{"900019_local_syndra_expert_agent_native_instructions", "up", "分支确认不再生成单独任务卡"},
+			{"900019_local_syndra_expert_agent_native_instructions", "down", "负责人选择 PR 就只建 PR"},
+		} {
+			sql, err := os.ReadFile("../../migrations/" + step.stem + "." + step.direction + ".sql")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, string(sql)); err != nil {
+				t.Fatal(err)
+			}
+			var actual string
+			if err := tx.QueryRow(ctx, "SELECT instructions FROM agent WHERE id=$1", expert).Scan(&actual); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(actual, before) || strings.Count(actual, step.want) != 1 {
+				t.Fatalf("%s.%s unexpected instructions: %s", step.stem, step.direction, actual)
 			}
 		}
 	})

@@ -25,7 +25,7 @@ func TestSyndraFirstFeishuReply(t *testing.T) {
 	rt := f.Runtime(t, "expert fixture")
 	agent := f.Agent(t, externalissue.BugExpertName, rt, testutil.Cols{"visibility": "workspace", "permission_mode": "public_to"})
 	f.Insert(t, "agent_invocation_target", testutil.Cols{"agent_id": agent, "target_type": "workspace", "target_id": ws})
-	for _, table := range []string{"local_syndra_manual_repair", "issue", "comment", "channel_installation", "channel_user_binding"} {
+	for _, table := range []string{"local_syndra_manual_repair", "local_syndra_personal_branch", "local_syndra_branch_wait", "local_syndra_branch_override", "issue", "comment", "channel_installation", "channel_user_binding"} {
 		f.Cleanup(t, "DELETE FROM "+table+" WHERE workspace_id=$1", ws)
 	}
 	f.Cleanup(t, "DELETE FROM agent_task_queue WHERE issue_id IN (SELECT id FROM issue WHERE workspace_id=$1)", ws)

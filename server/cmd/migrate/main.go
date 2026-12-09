@@ -140,6 +140,9 @@ var pgBigmOperatorClass = extensionOperatorClass{
 // they are still pending: a fresh self-hosted install, which is exactly where an
 // interrupted build would otherwise leave a permanently unusable index.
 var concurrentIndexCleanups = map[string]string{
+	"900014_local_syndra_personal_branch_uidx":                  "local_syndra_personal_branch_uidx",
+	"900016_local_syndra_branch_wait_uidx":                      "local_syndra_branch_wait_uidx",
+	"900018_local_syndra_branch_override_uidx":                  "local_syndra_branch_override_uidx",
 	"900006_local_syndra_feishu_issue_topic_uidx":               "local_syndra_feishu_issue_topic_uidx",
 	"900008_local_syndra_manual_repair_uidx":                    "local_syndra_manual_repair_uidx",
 	"900010_local_syndra_code_review_uidx":                      "local_syndra_code_review_uidx",

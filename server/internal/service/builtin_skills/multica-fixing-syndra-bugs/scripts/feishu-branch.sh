@@ -37,12 +37,17 @@ case "${1:-}" in
     endpoint="${base%/}/api/issues/syndra-feishu-repair"
     body=$(jq -cn --arg snapshot "$2" --arg issue "${3:-}" '{snapshot:$snapshot,issue:$issue}')
     args+=(--header 'Content-Type: application/json' --data-binary "$body") ;;
+  followup)
+    [[ $# == 2 || $# == 3 ]] || exit 2
+    endpoint="${base%/}/api/issues/syndra-feishu-repair"
+    body=$(jq -cn --arg snapshot "$2" --arg issue "${3:-}" '{snapshot:$snapshot,issue:$issue,mode:"followup"}')
+    args+=(--header 'Content-Type: application/json' --data-binary "$body") ;;
   options)
     [[ $# == 1 || $# == 2 ]] || exit 2
     if [[ $# == 2 ]]; then args+=(--get --data-urlencode "issue=$2"); fi ;;
-  choose|replace)
+  choose|replace|override)
     [[ $# == 5 ]] || exit 2
-    body=$(jq -cn --arg issue "$2" --arg repo "$3" --arg branch "$4" --arg snapshot "$5" --arg op "$1" '{issue:$issue,repo:$repo,branch:$branch,snapshot:$snapshot,replace:($op=="replace")}')
+    body=$(jq -cn --arg issue "$2" --arg repo "$3" --arg branch "$4" --arg snapshot "$5" --arg op "$1" '{issue:$issue,repo:$repo,branch:$branch,snapshot:$snapshot,replace:($op=="replace"),once:($op=="override")}')
     args+=(--header 'Content-Type: application/json' --data-binary "$body") ;;
   reviews)
     [[ $# == 1 || $# == 2 ]] || exit 2

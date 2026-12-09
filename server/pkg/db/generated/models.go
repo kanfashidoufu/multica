@@ -1609,6 +1609,28 @@ type LarkUserBinding struct {
 	BoundAt        pgtype.Timestamptz `json:"bound_at"`
 }
 
+type LocalSyndraBranchOverride struct {
+	WorkspaceID       pgtype.UUID        `json:"workspace_id"`
+	IssueID           pgtype.UUID        `json:"issue_id"`
+	ScopeID           pgtype.UUID        `json:"scope_id"`
+	MemberID          pgtype.UUID        `json:"member_id"`
+	Branch            string             `json:"branch"`
+	DecisionID        string             `json:"decision_id"`
+	DecisionCommentID pgtype.UUID        `json:"decision_comment_id"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type LocalSyndraBranchWait struct {
+	WaitID      pgtype.UUID        `json:"wait_id"`
+	WorkspaceID pgtype.UUID        `json:"workspace_id"`
+	ScopeID     pgtype.UUID        `json:"scope_id"`
+	IssueID     pgtype.UUID        `json:"issue_id"`
+	AgentID     pgtype.UUID        `json:"agent_id"`
+	MemberID    pgtype.UUID        `json:"member_id"`
+	Repo        string             `json:"repo"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+}
+
 type LocalSyndraBugCompletion struct {
 	IssueID     pgtype.UUID        `json:"issue_id"`
 	WorkspaceID pgtype.UUID        `json:"workspace_id"`
@@ -1652,6 +1674,23 @@ type LocalSyndraManualRepair struct {
 	SourceScope    []byte      `json:"source_scope"`
 	Reviews        []byte      `json:"reviews"`
 	ReviewMessages []byte      `json:"review_messages"`
+}
+
+type LocalSyndraPersonalBranch struct {
+	ScopeID           pgtype.UUID        `json:"scope_id"`
+	WorkspaceID       pgtype.UUID        `json:"workspace_id"`
+	SourceEnv         string             `json:"source_env"`
+	Repo              string             `json:"repo"`
+	VersionID         int64              `json:"version_id"`
+	MemberID          pgtype.UUID        `json:"member_id"`
+	Branch            string             `json:"branch"`
+	Candidates        []byte             `json:"candidates"`
+	Status            string             `json:"status"`
+	DecisionID        string             `json:"decision_id"`
+	DecisionSource    string             `json:"decision_source"`
+	DecisionIssueID   pgtype.UUID        `json:"decision_issue_id"`
+	DecisionCommentID pgtype.UUID        `json:"decision_comment_id"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
 
 type MaintenanceJob struct {

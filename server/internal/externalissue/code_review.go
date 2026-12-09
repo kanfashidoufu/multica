@@ -103,6 +103,13 @@ func (r BugReview) NeedsRiskAcceptance(direct bool) bool {
 }
 
 func BugBranchOverride(ctx context.Context, q *db.Queries, bug db.Issue, s BranchScope) (string, string, error) {
+	if row, err := q.GetSyndraBranchOverride(ctx, db.GetSyndraBranchOverrideParams{WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, ScopeID: s.ScopeID()}); err == nil {
+		if util.UUIDToString(row.MemberID) == s.Member && ValidBranch(row.Branch) {
+			return row.Branch, row.DecisionID, nil
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return "", "", err
+	}
 	member, err := util.ParseUUID(s.Member)
 	if err != nil {
 		return "", "", err
@@ -115,6 +122,20 @@ func CurrentRepairBranch(ctx context.Context, q *db.Queries, bug db.Issue, s Bra
 	b, id, err := BugBranchOverride(ctx, q, bug, s)
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return b, id, err
+	}
+	member, err := util.ParseUUID(s.Member)
+	if err != nil {
+		return "", "", err
+	}
+	if row, err := q.GetSyndraPersonalBranch(ctx, db.GetSyndraPersonalBranchParams{
+		WorkspaceID: bug.WorkspaceID, SourceEnv: s.Env, Repo: s.Repo, VersionID: s.Version, MemberID: member,
+	}); err == nil {
+		if row.Status == "confirmed" && row.Branch != "" && row.DecisionID != "" {
+			return row.Branch, row.DecisionID, nil
+		}
+		return "", "", ErrBranchInput
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return "", "", err
 	}
 	t, err := s.ExistingTicket(ctx, q, bug.WorkspaceID)
 	if err != nil {

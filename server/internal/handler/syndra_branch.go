@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -12,6 +15,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/externalissue"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
 )
 
 func branchError(w http.ResponseWriter, err error) {
@@ -38,6 +42,50 @@ func (h *Handler) syndraBranchImporter(q *db.Queries) externalissue.Importer {
 	return externalissue.Importer{Queries: q, IssueService: h.IssueService, Bus: h.Bus, Config: externalissue.Config{BugAutomationAssignees: os.Getenv("MULTICA_EXTERNAL_BUG_AUTOMATION_ASSIGNEES")}}
 }
 
+// findOwnerTriggerComment returns the verified member comment authored by owner
+// that triggered this run (or, for an initial delegated run with no trigger
+// comment, the owner's latest non-deleted comment on the bug).
+func (h *Handler) findOwnerTriggerComment(ctx context.Context, bug db.Issue, task db.AgentTaskQueue, owner pgtype.UUID, requireTrigger bool) (db.Comment, bool, error) {
+	if task.TriggerCommentID.Valid {
+		c, err := h.Queries.GetCommentInWorkspace(ctx, db.GetCommentInWorkspaceParams{WorkspaceID: bug.WorkspaceID, ID: task.TriggerCommentID})
+		if err == nil && c.IssueID == bug.ID && c.AuthorType == "member" && c.AuthorID == owner && !c.DeletedAt.Valid && strings.TrimSpace(c.Content) != "" {
+			return c, true, nil
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return db.Comment{}, false, err
+		}
+	}
+	if requireTrigger {
+		return db.Comment{}, false, nil
+	}
+	rows, err := h.Queries.ListCommentsForIssue(ctx, db.ListCommentsForIssueParams{WorkspaceID: bug.WorkspaceID, IssueID: bug.ID, Limit: 50})
+	if err != nil {
+		return db.Comment{}, false, err
+	}
+	var latest db.Comment
+	for _, c := range rows {
+		if c.AuthorType != "member" || c.AuthorID != owner || c.DeletedAt.Valid || strings.TrimSpace(c.Content) == "" {
+			continue
+		}
+		if !latest.ID.Valid || c.CreatedAt.Time.After(latest.CreatedAt.Time) {
+			latest = c
+		}
+	}
+	return latest, latest.ID.Valid, nil
+}
+
+func mergeUniqueBranches(groups ...[]string) []string {
+	var out []string
+	for _, g := range groups {
+		for _, b := range g {
+			if externalissue.ValidBranch(b) && !slices.Contains(out, b) {
+				out = append(out, b)
+			}
+		}
+	}
+	return out
+}
+
 func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 	bug, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
 	if !ok {
@@ -47,6 +95,8 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 		Repo            string
 		Candidates      []string
 		MissingDecision string                     `json:"missing_decision"`
+		ConfirmBranch   string                     `json:"confirm_branch"`
+		Once            bool                       `json:"once"`
 		TestPR          string                     `json:"test_pr"`
 		TestHead        string                     `json:"test_head"`
 		Review          *externalissue.ReviewInput `json:"code_review"`
@@ -65,37 +115,54 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if in.ConfirmBranch != "" && !externalissue.ValidBranch(in.ConfirmBranch) {
+		writeError(w, 400, "invalid confirm branch")
+		return
+	}
 	ctx := r.Context()
 	i := h.syndraBranchImporter(h.Queries)
 	scope, err := i.BranchScope(ctx, bug, in.Repo)
-	if err != nil {
-		branchError(w, err)
-		return
-	}
-	actorType, actorID := h.resolveActor(r, requestUserID(r), scope.Workspace)
-	// The shared executor acts for the current source member. Reassignment
-	// must not let a run started for the previous member use the new default.
+
+	// Determine actor identity early so that when a reassigned Syndra owner
+	// personally triggers the expert via a comment on the original Bug
+	// (e.g. QTB-2365), we can transparently record their manual delegation.
+	actorType, actorID := h.resolveActor(r, requestUserID(r), uuidToString(bug.WorkspaceID))
+	var activeTask db.AgentTaskQueue
+	var hasTask bool
 	if actorType == "agent" {
-		task, valid := h.taskFromRequestHeader(r)
-		if !valid || task.IssueID != bug.ID || task.AgentID != bug.AssigneeID || uuidToString(task.AgentID) != actorID || bug.AssigneeType.String != "agent" || (in.Review != nil && (task.Status != "running" || task.ChatSessionID.Valid)) {
+		activeTask, hasTask = h.taskFromRequestHeader(r)
+		if !hasTask || activeTask.IssueID != bug.ID || activeTask.AgentID != bug.AssigneeID || uuidToString(activeTask.AgentID) != actorID || bug.AssigneeType.String != "agent" || (in.Review != nil && (activeTask.Status != "running" || activeTask.ChatSessionID.Valid)) {
 			writeError(w, 403, "not the assigned bug task")
 			return
 		}
-		agent, err := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: bug.AssigneeID, WorkspaceID: bug.WorkspaceID})
-		if err != nil {
-			branchError(w, err)
+		agent, aErr := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: bug.AssigneeID, WorkspaceID: bug.WorkspaceID})
+		if aErr != nil {
+			branchError(w, aErr)
 			return
 		}
-		shared, err := externalissue.IsWorkspaceBugExpert(ctx, h.Queries, agent, bug.WorkspaceID)
-		if err != nil {
-			branchError(w, err)
+		shared, sErr := externalissue.IsWorkspaceBugExpert(ctx, h.Queries, agent, bug.WorkspaceID)
+		if sErr != nil {
+			branchError(w, sErr)
 			return
 		}
 		if !shared {
 			writeError(w, 403, "assigned agent is not the workspace bug repair expert")
 			return
 		}
-		if isTerminalTaskStatus(task.Status) || uuidToString(task.OriginatorUserID) != scope.Member {
+		if errors.Is(err, externalissue.ErrBranchInput) && !isTerminalTaskStatus(activeTask.Status) && !activeTask.ChatSessionID.Valid && activeTask.OriginatorUserID.Valid {
+			if _, okOwnerComment, cErr := h.findOwnerTriggerComment(ctx, bug, activeTask, activeTask.OriginatorUserID, true); cErr == nil && okOwnerComment {
+				if delegated, dErr := i.AutoDelegateFromOwnerComment(ctx, bug, bug.AssigneeID, activeTask.OriginatorUserID); dErr == nil && delegated {
+					scope, err = i.BranchScope(ctx, bug, in.Repo)
+				}
+			}
+		}
+	}
+	if err != nil {
+		branchError(w, err)
+		return
+	}
+	if actorType == "agent" {
+		if isTerminalTaskStatus(activeTask.Status) || uuidToString(activeTask.OriginatorUserID) != scope.Member {
 			writeError(w, 409, "Syndra assignee changed; preserve work and hand off to the current member")
 			return
 		}
@@ -147,8 +214,101 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, result)
 	}
-	// Only a member reply in this bug's current scope is an override. The
-	// parent binds the compact human reply to the repo/version on that turn.
+
+	// Read or seed personal version branch state from dedicated storage (never creating a separate task card).
+	personal, reopened, err := i.ResolveOrSeedPersonalBranch(ctx, bug, scope, in.Candidates, in.MissingDecision)
+	if err != nil {
+		branchError(w, err)
+		return
+	}
+	if reopened {
+		result["reopened"] = true
+	}
+
+	// Same-task confirmation: when the current verified owner already confirmed
+	// the branch in the Bug comment thread (or directly via member call), persist
+	// it right here so this exact run can continue immediately without blocking.
+	if in.ConfirmBranch != "" {
+		if manual && in.ConfirmBranch == "test" {
+			writeError(w, 409, "choose a development branch distinct from test")
+			return
+		}
+		candidates := mergeUniqueBranches(externalissue.DecodeBranchCandidates(personal.Candidates), in.Candidates)
+		var commentID pgtype.UUID
+		decisionID := uuidToString(dbid.NewV7())
+		decisionSource := "member_api"
+		if actorType == "agent" {
+			if activeTask.Status != "running" || activeTask.ChatSessionID.Valid {
+				writeError(w, 403, "in-task branch confirmation requires an active issue run")
+				return
+			}
+			ownerComment, found, cErr := h.findOwnerTriggerComment(ctx, bug, activeTask, parseUUID(scope.Member), false)
+			if cErr != nil {
+				branchError(w, cErr)
+				return
+			}
+			if !found {
+				writeError(w, 409, "未找到当前负责人在本单的分支确认回复，请先由负责人确认分支")
+				return
+			}
+			ev := externalissue.FeishuBranchEvidence{UserText: ownerComment.Content}
+			// A real human reply comment (TriggerCommentID) may pick any discovered
+			// candidate semantically ("用第二个", "确定使用该分支") or name another ref;
+			// an initial direct run without a trigger comment (e.g. "用 v3.1560 帮我修")
+			// must explicitly contain the branch ref so "帮我修一下" cannot self-confirm.
+			matchCandidates := candidates
+			if !activeTask.TriggerCommentID.Valid || ownerComment.ID != activeTask.TriggerCommentID {
+				matchCandidates = nil
+			}
+			if !ev.SupportsBranch(in.ConfirmBranch, matchCandidates) {
+				writeError(w, 409, "当前负责人的回复尚未明确对应到该分支，请先核对后再确认")
+				return
+			}
+			commentID = ownerComment.ID
+			decisionID = uuidToString(ownerComment.ID)
+			decisionSource = "issue_comment"
+		}
+		tx, tErr := h.TxStarter.Begin(ctx)
+		if tErr != nil {
+			branchError(w, tErr)
+			return
+		}
+		defer tx.Rollback(ctx)
+		q := h.Queries.WithTx(tx)
+		var waiters []db.LocalSyndraBranchWait
+		if in.Once {
+			if _, oErr := externalissue.ConfirmBugOverrideInTx(ctx, q, bug, scope, in.ConfirmBranch, decisionID, commentID); oErr != nil {
+				branchError(w, oErr)
+				return
+			}
+		} else {
+			var cErr error
+			personal, waiters, cErr = externalissue.ConfirmPersonalBranchInTx(ctx, q, scope, in.ConfirmBranch, candidates, decisionID, decisionSource, bug.ID, commentID)
+			if cErr != nil {
+				branchError(w, cErr)
+				return
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			branchError(w, err)
+			return
+		}
+		if err := i.EndBranchWait(ctx, bug, scope); err != nil {
+			branchError(w, err)
+			return
+		}
+		if !in.Once && len(waiters) > 0 {
+			i.ResumeBranchWaiters(ctx, waiters, scope, in.ConfirmBranch, bug.ID)
+		}
+		if in.Once {
+			resolved("issue_override", in.ConfirmBranch, decisionID)
+		} else {
+			resolved("personal_default", personal.Branch, personal.DecisionID)
+		}
+		return
+	}
+
+	// Per-issue override takes precedence over personal version default.
 	branchOverride, id, err := externalissue.BugBranchOverride(ctx, h.Queries, bug, scope)
 	if err == nil {
 		if !externalissue.ValidBranch(branchOverride) {
@@ -166,101 +326,40 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 		branchError(w, err)
 		return
 	}
+
+	if personal.Status == "confirmed" && personal.Branch != "" {
+		resolved("personal_default", personal.Branch, personal.DecisionID)
+		return
+	}
+
 	ws, err := h.Queries.GetWorkspace(ctx, bug.WorkspaceID)
 	if err != nil {
 		branchError(w, err)
 		return
 	}
 	inline := ws.Slug == externalissue.ExpertWorkspace && externalissue.IsSyndraBug(bug)
-	ticket, err := i.BranchTicket(ctx, bug, scope, in.Candidates, actorType, parseUUID(actorID), inline)
-	if err != nil {
-		branchError(w, err)
-		return
-	}
-	if !h.requireProjectVisible(w, r, scope.Workspace, ticket.ProjectID, 404, "confirmation issue not found") {
-		return
-	}
-	result["confirmation_issue_id"] = uuidToString(ticket.ID)
-	branch, receipt, err := externalissue.ConfirmedBranch(ctx, h.Queries, ticket, scope)
-	if err != nil {
-		branchError(w, err)
-		return
-	}
-	if inline && ticket.Status == "done" && branch == "" {
-		ticket, err = i.RecoverClosedBranchTicket(ctx, ticket, scope)
-		if err != nil {
-			branchError(w, err)
-			return
-		}
-		branch, receipt, err = externalissue.ConfirmedBranch(ctx, h.Queries, ticket, scope)
-		if err != nil {
-			branchError(w, err)
-			return
-		}
-	}
-	if ticket.Status == "done" && ((in.MissingDecision != "" && in.MissingDecision == receipt) || (inline && branch == "")) {
-		// Do not invalidate a replacement another member reply just committed.
-		ticket, err = h.Queries.UpdateIssue(ctx, db.UpdateIssueParams{
-			ID: ticket.ID, ExpectedRevision: pgtype.Int8{Int64: ticket.Revision, Valid: true}, Status: pgtype.Text{String: "todo", Valid: true},
-			AssigneeType: ticket.AssigneeType, AssigneeID: ticket.AssigneeID, ParentIssueID: ticket.ParentIssueID,
-			ProjectID: ticket.ProjectID, Stage: ticket.Stage, StartDate: ticket.StartDate, DueDate: ticket.DueDate,
-		})
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, 409, "decision changed; resolve again")
-			return
-		}
-		if err != nil {
-			branchError(w, err)
-			return
-		}
-		h.publishIssueSnapshots(ctx, []db.Issue{ticket}, actorType, actorID)
-		result["reopened"] = true
-	}
-	if ticket.Status == "done" && branch != "" {
-		resolved("personal_default", branch, receipt)
-		return
-	}
-	if ticket.Status == "done" || ticket.Status == "cancelled" {
-		writeError(w, 409, "confirmation was closed without a valid branch; ask the assignee to reopen it")
-		return
-	}
+	candidates := externalissue.DecodeBranchCandidates(personal.Candidates)
 	result["state"] = "waiting"
-	var command string
+	result["candidates"] = candidates
 	if inline {
 		result["reply_on_bug"] = true
-		verb := "确认分支"
-		if branch != "" {
-			verb = "更换分支"
-		}
-		command = verb + " " + service.IssueIdentifier(ws.IssuePrefix, bug.Number) + " " + scope.Repo + " <分支名>"
-		result["feishu_command"] = command
 	}
 	if actorType == "agent" {
 		originator := h.invokeOriginatorFromRequest(r, actorType, actorID)
 		if originator == "" {
-			writeError(w, 403, "a human originator is required to register a wakeup")
+			writeError(w, 403, "a human originator is required to register a branch wait")
 			return
 		}
-		c := service.WakeupCondition{Type: "other_issue", IssueID: uuidToString(ticket.ID), State: "done"}
-		var existing string
-		instruction := externalissue.BranchWaitInstruction + scope.Marker()
-		err = h.DB.QueryRow(ctx, `SELECT id::text FROM issue_wakeup WHERE workspace_id=$1 AND issue_id=$2 AND agent_id=$3 AND enabled AND paused_reason IS NULL AND condition->>'type'='other_issue' AND condition->>'issue_id'=$4 AND condition->>'state'='done' AND instruction=$5 AND (expires_at IS NULL OR expires_at>now()) LIMIT 1`, bug.WorkspaceID, bug.ID, bug.AssigneeID, c.IssueID, instruction).Scan(&existing)
-		if errors.Is(err, pgx.ErrNoRows) {
-			condition, _ := json.Marshal(c)
-			svc := service.IssueWakeupService{Tasks: h.TaskService}
-			rule, err := svc.Create(ctx, bug.ID, parseUUID(originator), h.wakeupSourceTaskID(r), service.WakeupInput{Kind: "event", Mode: "once", AgentID: actorID, Condition: condition, Instruction: instruction})
-			if err != nil {
-				wakeupError(w, err)
-				return
-			}
-			existing = uuidToString(rule.ID)
-		} else if err != nil {
+		wait, err := i.RegisterBranchWait(ctx, bug, scope, bug.AssigneeID)
+		if err != nil {
 			branchError(w, err)
 			return
 		}
-		result["wakeup_id"] = existing
+		waitID := uuidToString(wait.WaitID)
+		result["wait_id"] = waitID
+		result["wakeup_id"] = waitID
 		if inline {
-			if err := i.NotifyBranchWait(ctx, bug, scope, parseUUID(existing), service.IssueIdentifier(ws.IssuePrefix, bug.Number), branch != "", in.Candidates); err != nil {
+			if err := i.NotifyBranchWait(ctx, bug, scope, wait.WaitID, service.IssueIdentifier(ws.IssuePrefix, bug.Number), reopened, candidates); err != nil {
 				branchError(w, err)
 				return
 			}

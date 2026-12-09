@@ -229,6 +229,9 @@ func (i *Importer) updateBugSyncMirror(ctx context.Context, existing db.Issue, a
 		// This source command stops work, unlike an ordinary Multica status edit.
 		// Settle the cancellations in the same transaction as the mirror write.
 		if source.terminalBySyndra {
+			if err = q.DeleteSyndraBranchWaitsForIssue(ctx, db.DeleteSyndraBranchWaitsForIssueParams{WorkspaceID: updated.WorkspaceID, IssueID: updated.ID}); err != nil {
+				return current, db.Issue{}, nil, err
+			}
 			if err = q.DisableIssueWakeups(ctx, updated.ID); err != nil {
 				return current, db.Issue{}, nil, err
 			}

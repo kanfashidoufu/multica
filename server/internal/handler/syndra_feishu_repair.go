@@ -11,13 +11,16 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/externalissue"
 	"github.com/multica-ai/multica/server/internal/integrations/channel/engine"
 	"github.com/multica-ai/multica/server/internal/integrations/lark"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 type repairCandidate struct {
@@ -56,7 +59,8 @@ func (h *Handler) repairCandidates(ctx context.Context, t branchChatTurn) ([]rep
 }
 
 // The expert interprets intent. This endpoint grounds its decision in the
-// current human turn and can only enqueue repair, never approve a branch or PR.
+// current human turn and can enqueue repair or forward follow-up instructions
+// to the assigned bug task, never approving a PR or merge directly.
 func (h *Handler) SyndraFeishuRepair(w http.ResponseWriter, r *http.Request) {
 	t, ok := h.requireFeishuExpertTurn(w, r)
 	if !ok {
@@ -91,9 +95,13 @@ func (h *Handler) SyndraFeishuRepair(w http.ResponseWriter, r *http.Request) {
 		}{topic, text, snapshot, candidates, more})
 		return
 	}
-	var in struct{ Issue, Snapshot string }
+	var in struct{ Issue, Snapshot, Mode string }
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&in); err != nil {
 		writeError(w, 400, "无法读取接单请求")
+		return
+	}
+	if in.Mode != "" && in.Mode != "repair" && in.Mode != "followup" {
+		writeError(w, 400, "无效的对话动作模式")
 		return
 	}
 	if text == "" || in.Snapshot != snapshot {
@@ -138,6 +146,20 @@ func (h *Handler) SyndraFeishuRepair(w http.ResponseWriter, r *http.Request) {
 	}
 	i := h.syndraBranchImporter(h.Queries)
 	inst := engine.ResolvedInstallation{ID: t.inst.ID, WorkspaceID: t.ws.ID, AgentID: t.inst.AgentID}
+	if in.Mode == "followup" {
+		reply, fErr := h.forwardFeishuBugFollowup(ctx, t, inst, m.MessageID, bug, key, text)
+		switch {
+		case errors.Is(fErr, externalissue.ErrBranchInput):
+			writeError(w, 409, "这张 Bug 不能同步补充说明，请核对当前负责人和任务状态")
+		case errors.Is(fErr, errBranchChat), errors.Is(fErr, pgx.ErrNoRows):
+			writeError(w, 409, "对话已更新，请按最新消息判断")
+		case fErr != nil:
+			writeError(w, 500, "暂时无法将说明同步到原 Bug")
+		default:
+			writeJSON(w, 200, map[string]any{"issue": key, "forwarded": true, "reply": reply})
+		}
+		return
+	}
 	updated, reply, err := i.DelegateManualRepair(ctx, bug, t.inst.AgentID, t.user, nil, &externalissue.RepairChatRequest{TaskID: t.delivery.TaskID, Text: text, CheckTurn: func(q *db.Queries) error {
 		return validateBranchTurnWrite(ctx, q, inst, t.user, t.delivery.TaskID, m.MessageID)
 	}})
@@ -156,4 +178,103 @@ func (h *Handler) SyndraFeishuRepair(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]string{"issue": key, "reply": reply})
 	}
+}
+
+// forwardFeishuBugFollowup posts the owner's actual Feishu message as a member
+// comment on the original Bug and wakes/steers the expert run so the user can
+// steer, add context, retry, or refine a fix naturally from Feishu.
+func (h *Handler) forwardFeishuBugFollowup(ctx context.Context, t branchChatTurn, inst engine.ResolvedInstallation, messageID string, original db.Issue, key, text string) (string, error) {
+	if !externalissue.IsSyndraBug(original) || original.Status == "done" || original.Status == "cancelled" {
+		return "", externalissue.ErrBranchInput
+	}
+	// If the bug is not yet delegated to the expert for this owner, start
+	// delegation first so the follow-up message directly launches the repair.
+	if original.AssigneeType.String != "agent" || original.AssigneeID != t.inst.AgentID {
+		i := h.syndraBranchImporter(h.Queries)
+		updated, reply, err := i.DelegateManualRepair(ctx, original, t.inst.AgentID, t.user, nil, &externalissue.RepairChatRequest{TaskID: t.delivery.TaskID, Text: text, CheckTurn: func(q *db.Queries) error {
+			return validateBranchTurnWrite(ctx, q, inst, t.user, t.delivery.TaskID, messageID)
+		}})
+		if err != nil {
+			return "", err
+		}
+		if updated.Revision != original.Revision {
+			h.publishIssueSnapshots(ctx, []db.Issue{updated}, "member", uuidToString(t.user))
+		}
+		return reply, nil
+	}
+
+	// Ensure reassigned-owner takeover works seamlessly when a bug was still
+	// sitting on the expert from an earlier pilot assignee (e.g. QTB-2365).
+	i := h.syndraBranchImporter(h.Queries)
+	if _, err := i.AutoDelegateFromOwnerComment(ctx, original, t.inst.AgentID, t.user); err != nil {
+		return "", err
+	}
+
+	tx, err := h.TxStarter.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	q := h.Queries.WithTx(tx)
+	if err := validateBranchTurnWrite(ctx, q, inst, t.user, t.delivery.TaskID, messageID); err != nil {
+		return "", err
+	}
+	bug, err := q.LockIssueForDescriptionUpdate(ctx, db.LockIssueForDescriptionUpdateParams{WorkspaceID: t.ws.ID, ID: original.ID})
+	if err != nil {
+		return "", err
+	}
+	if !externalissue.IsSyndraBug(bug) || bug.Status == "done" || bug.Status == "cancelled" || bug.AssigneeType.String != "agent" || bug.AssigneeID != t.inst.AgentID {
+		return "", externalissue.ErrBranchInput
+	}
+	member, err := q.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{WorkspaceID: t.ws.ID, UserID: t.user})
+	if err != nil {
+		return "", err
+	}
+	if projectaccess.IsGuestRole(member.Role) {
+		return "", externalissue.ErrBranchInput
+	}
+	vis, err := projectaccess.ForMember(ctx, q, member)
+	if err != nil {
+		return "", err
+	}
+	if !vis.CanSeeProject(bug.ProjectID) {
+		return "", externalissue.ErrBranchInput
+	}
+	// Verify the sender is the current Syndra assignee via BranchScope check on a dummy repo URL.
+	txImporter := h.syndraBranchImporter(q)
+	scope, sErr := txImporter.BranchScope(ctx, bug, "https://gitee.com/example/check")
+	if sErr != nil || scope.Member != uuidToString(t.user) {
+		return "", externalissue.ErrBranchInput
+	}
+
+	commentID := pgtype.UUID{Bytes: uuid.NewSHA1(t.inst.ID.Bytes, []byte("syndra-followup:"+messageID)), Valid: true}
+	prior, err := q.GetCommentInWorkspace(ctx, db.GetCommentInWorkspaceParams{WorkspaceID: t.ws.ID, ID: commentID})
+	if err == nil {
+		if prior.IssueID != bug.ID || prior.AuthorType != "member" || prior.AuthorID != t.user || prior.DeletedAt.Valid {
+			return "", externalissue.ErrBranchInput
+		}
+		return fmt.Sprintf("这条补充说明已同步到 %s，修复任务会按最新内容继续。", key), nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	row, err := q.CreateComment(ctx, db.CreateCommentParams{
+		ID: commentID, WorkspaceID: t.ws.ID, IssueID: bug.ID,
+		AuthorType: "member", AuthorID: t.user, Content: text, Type: "comment", SourceTaskID: t.delivery.TaskID,
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	actor := uuidToString(t.user)
+	comment := row.Comment()
+	resp := commentToResponse(comment, nil, nil)
+	resp.IssueRevision = row.IssueRevision
+	h.publish(protocol.EventCommentCreated, uuidToString(t.ws.ID), "member", actor, map[string]any{
+		"comment": resp, "issue_title": bug.Title, "issue_status": bug.Status, "issue_revision": row.IssueRevision,
+	})
+	h.triggerTasksForComment(ctx, bug, comment, nil, "member", actor, actor, nil, commentSteerRequest{})
+	return fmt.Sprintf("已把你的要求同步到 %s，修复专家会按最新说明继续处理。", key), nil
 }
