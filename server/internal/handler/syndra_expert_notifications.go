@@ -12,6 +12,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/externalissue"
 	"github.com/multica-ai/multica/server/internal/integrations/channel"
 	"github.com/multica-ai/multica/server/internal/integrations/lark"
+	"github.com/multica-ai/multica/server/internal/issuestatus"
 	"github.com/multica-ai/multica/server/internal/notifications"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -63,12 +64,56 @@ func (c SyndraExpertNotifications) MatchesIssue(ctx context.Context, workspace, 
 	return externalissue.IsWorkspaceBugExpert(ctx, q, agent, workspace)
 }
 
-func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.NotificationMessage) error {
-	return c.send(ctx, msg, msg.InboxItemID, nil)
+type expertSendOptions struct {
+	start        *repairStartNotice
+	overrideText string
 }
 
-func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.NotificationMessage, deliveryKey string, start *repairStartNotice) error {
+func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.NotificationMessage) error {
+	return c.send(ctx, msg, msg.InboxItemID, expertSendOptions{})
+}
+
+var errNoActiveExpertInstallation = errors.New("no active Feishu bug expert installation")
+
+func (c SyndraExpertNotifications) activeExpertInstallation(ctx context.Context, ws pgtype.UUID) (lark.Installation, error) {
 	h := c.Handler
+	installs, err := h.LarkInstallations.ListByWorkspace(ctx, ws)
+	if err != nil {
+		return lark.Installation{}, err
+	}
+	var selected lark.Installation
+	for _, inst := range installs {
+		if inst.Status != string(lark.InstallationActive) {
+			continue
+		}
+		agent, err := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{WorkspaceID: ws, ID: inst.AgentID})
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return lark.Installation{}, err
+		}
+		ok, err := externalissue.IsWorkspaceBugExpert(ctx, h.Queries, agent, ws)
+		if err != nil {
+			return lark.Installation{}, err
+		}
+		if !ok {
+			continue
+		}
+		if selected.ID.Valid {
+			return lark.Installation{}, errors.New("ambiguous active Feishu bug expert installation")
+		}
+		selected = inst
+	}
+	if !selected.ID.Valid {
+		return lark.Installation{}, errNoActiveExpertInstallation
+	}
+	return selected, nil
+}
+
+func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.NotificationMessage, deliveryKey string, opts expertSendOptions) error {
+	h := c.Handler
+	start := opts.start
 	ws, user := parseUUID(msg.WorkspaceID), parseUUID(msg.RecipientUserID)
 	id, err := util.ParseUUID(msg.IssueID)
 	if err != nil {
@@ -102,39 +147,23 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 	if !visible.CanSeeProject(bug.ProjectID) {
 		return errors.New("recipient cannot access bug")
 	}
-	installs, err := h.LarkInstallations.ListByWorkspace(ctx, ws)
+	selected, err := c.activeExpertInstallation(ctx, ws)
 	if err != nil {
 		return err
 	}
-	var selected lark.Installation
-	for _, inst := range installs {
-		if inst.Status != string(lark.InstallationActive) {
-			continue
-		}
-		agent, err := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{WorkspaceID: ws, ID: inst.AgentID})
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		ok, err := externalissue.IsWorkspaceBugExpert(ctx, h.Queries, agent, ws)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			continue
-		}
-		if selected.ID.Valid {
-			return errors.New("ambiguous active Feishu bug expert installation")
-		}
-		selected = inst
-	}
-	if !selected.ID.Valid {
-		return errors.New("no active Feishu bug expert installation")
-	}
 	if start != nil && selected.AgentID != start.agent {
 		return nil
+	}
+	// Terminal completion/closure notices for existing topics are delivered by
+	// RunIssueClosures. Avoid sending a duplicate generic "任务状态已更新" reply
+	// when a member also opted into status_changes.
+	if start == nil && opts.overrideText == "" && msg.Type == "status_changed" {
+		if cat, catErr := issuestatus.CategoryWithError(ctx, h.Queries, ws, bug.Status); catErr == nil && (cat == issuestatus.CategoryDone || cat == issuestatus.CategoryClosed) {
+			var hasTopic bool
+			if err := h.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM local_syndra_feishu_issue_topic WHERE installation_id=$1 AND member_id=$2 AND issue_id=$3)`, selected.ID, user, bug.ID).Scan(&hasTopic); err == nil && hasTopic {
+				return nil
+			}
+		}
 	}
 	binding, err := h.Queries.FindChannelBindingForMemberOnAgentInstallation(ctx, db.FindChannelBindingForMemberOnAgentInstallationParams{
 		WorkspaceID: ws, MulticaUserID: user, ChannelType: string(channel.TypeFeishu), AgentID: selected.AgentID,
@@ -170,7 +199,9 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 	msg.Body, msg.URL = "", ""
 	var content string
 	var rich bool
-	if start != nil {
+	if opts.overrideText != "" {
+		content = opts.overrideText
+	} else if start != nil {
 		content = fmt.Sprintf("我已开始排查 %s。需要你选分支，或有修复结果时，我会在这里告诉你。", msg.IssueIdentifier)
 	} else {
 		content, rich = lark.FormatExpertNotification(enterpriseLark.NotificationText(msg), body, issueURL)

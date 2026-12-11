@@ -803,7 +803,9 @@ func main() {
 	go notificationDispatcher.RunWorker(sweepCtx)
 	if expertDispatcher != nil {
 		go expertDispatcher.RunWorker(sweepCtx)
-		go (handler.SyndraExpertNotifications{Handler: h}).RunRepairStarts(sweepCtx, bus, notifications.ConfigFromEnv())
+		expertNotifier := handler.SyndraExpertNotifications{Handler: h}
+		go expertNotifier.RunRepairStarts(sweepCtx, bus, notifications.ConfigFromEnv())
+		expertNotifier.StartIssueClosures(sweepCtx, bus, notifications.ConfigFromEnv())
 	}
 	go invitationNotifier.RunWorker(sweepCtx)
 	if autopilotSvc.QuotaEnabled() {

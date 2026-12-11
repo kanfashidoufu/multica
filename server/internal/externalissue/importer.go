@@ -1096,6 +1096,31 @@ func (i *Importer) publishInboxNew(item db.InboxItem, issueStatus string) {
 	})
 }
 
+// SyndraBugStatusKind normalizes Syndra's mirrored bug_status / bug_status_name
+// metadata into a terminal kind ("closed", "resolved", "cancelled") or "".
+func SyndraBugStatusKind(metadata []byte) string {
+	var m struct {
+		Code string `json:"bug_status"`
+		Name string `json:"bug_status_name"`
+	}
+	if len(metadata) == 0 || json.Unmarshal(metadata, &m) != nil {
+		return ""
+	}
+	for _, raw := range []string{m.Code, m.Name} {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		switch v {
+		case "closed", "已关闭":
+			return "closed"
+		case "resolved", "已解决":
+			return "resolved"
+		}
+		if strings.Contains(v, "cancel") || strings.Contains(v, "取消") {
+			return "cancelled"
+		}
+	}
+	return ""
+}
+
 func (i *Importer) publishExternalIssueUpdated(ctx context.Context, prev db.Issue, updated db.Issue, source string, assignment *db.InboxItem) {
 	if i.Bus == nil {
 		return
@@ -1124,6 +1149,9 @@ func (i *Importer) publishExternalIssueUpdated(ctx context.Context, prev db.Issu
 		"creator_type":        prev.CreatorType,
 		"creator_id":          util.UUIDToString(prev.CreatorID),
 		"source":              source,
+	}
+	if IsSyndraBug(updated) && SyndraBugStatusKind(prev.Metadata) != "closed" && SyndraBugStatusKind(updated.Metadata) == "closed" {
+		payload["syndra_closed"] = true
 	}
 	if assignment != nil && updated.AssigneeType.String == "member" && updated.AssigneeID == assignment.RecipientID && IsSyndraBug(updated) {
 		// The importer already wrote and announced this member's assignment.

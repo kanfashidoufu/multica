@@ -100,7 +100,7 @@ func (c SyndraExpertNotifications) deliverNextRepairStart(ctx context.Context, c
 		WorkspaceID: uuidToString(n.ws), RecipientUserID: uuidToString(n.member),
 		IssueID: uuidToString(n.issue), IssueIdentifier: issueKey,
 		URL: cfg.AppURL + "/" + externalissue.ExpertWorkspace + "/issues/" + issueKey,
-	}, key, &n)
+	}, key, expertSendOptions{start: &n})
 	if err != nil {
 		return true, fmt.Errorf("issue %s, run %s: %w", issueKey, uuidToString(n.task), err)
 	}
