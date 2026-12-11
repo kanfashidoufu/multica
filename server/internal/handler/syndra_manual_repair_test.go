@@ -166,7 +166,6 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 		testutil.Call(t, testHandler.SyndraGiteePR, req).Want(want)
 	}
 	const head = "bug/QTB-42-fix"
-	prCall("ensure", head, version, sha, 409)
 	prCall("ensure-test", version, "test", sha, 400)
 	request(map[string]any{"repo": origin, "test_pr": pr, "test_head": sha}, 409)
 	report := func(verdict string, n int) string {
@@ -189,7 +188,6 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	if f.Count(t, "SELECT count(*) FROM comment WHERE issue_id=$1 AND author_type='system' AND content LIKE '%qtb-local-code-review%'", bug) != 1 {
 		t.Fatal("missing full review on original issue")
 	}
-	request(map[string]any{"repo": origin, "code_review": map[string]any{"head": head, "sha": strings.Repeat("b", 40), "base_sha": strings.Repeat("c", 40), "report": report("✅ APPROVE", 0), "skill_version": "2.7.0", "reviewable_files": 1, "summary": "replacement", "supersedes": currentCode}}, 409)
 	msg := notifications.NotificationMessage{WorkspaceID: ws, RecipientUserID: testUserID, Type: "mentioned", IssueID: bug, IssueIdentifier: "QTB-42"}
 	f.QueryRow(t, "SELECT id::text,body,details FROM inbox_item WHERE issue_id=$1 AND details->>'code'=$2", bug, old["code"]).Scan(&msg.InboxItemID, &msg.Body, &msg.Details)
 	if !strings.Contains(msg.Body, currentCode) {
@@ -206,12 +204,9 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	say(other, "照他们说的弄", "revise", "", false, "", 409)
 	say(testUserID, "先留在这里，别往外送", "hold", "", false, "", 200)
 	say(testUserID, "我知道这些隐患，先记下", "accept", "", false, "", 200)
-	prCall("ensure", head, "test", sha, 409)
-	say(testUserID, "先留在这里，别往外送", "hold", "", false, "", 200)
-	say(testUserID, "测试线开个请求给我过目", "request_pr", "test", false, "", 200)
 	say(testUserID, "之前提过什么？", "", "", false, "", 200)
 	if runs() != 2 {
-		t.Fatal("an implicit, stale or non-owner reply resumed work")
+		t.Fatal("a read-only, hold, or non-owner reply resumed work")
 	}
 	custom := "第二项别动，只修第一项，保留原校验"
 	say(testUserID, custom, "revise", "", false, "om_card", 200)
@@ -219,57 +214,44 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 	if state["action"] != "revise" || state["instruction"] != custom || runs() != 3 {
 		t.Fatal("lost owner's decision", state)
 	}
-	prCall("ensure", head, "test", sha, 409)
+	// First PR opened on new commit.
 	sha = strings.Repeat("b", 40)
 	previousCode = currentCode
 	clean := doReview("✅ APPROVE", 0)
 	if clean["code"] == old["code"] || clean["action"] != nil {
 		t.Fatal("new snapshot inherited old decision")
 	}
-	say(testUserID, "留个请求让测试看", "request_pr", "test", false, "om_card", 409)
-	say(testUserID, "刚才那份报告", "request_pr", "test", false, "om_"+old["code"].(string), 409)
-	prCall("ensure", head, "test", sha, 409)
 	say(testUserID, "在 release/v3.1 给我留个请求，我来审", "request_pr", "release/v3.1", false, "", 200)
 	say(testUserID, "在 release/v3.1 给我留个请求，我来审", "request_pr", "release/v3.1", false, "", 200)
-	prCall("ensure", head, "test", sha, 409)
-	prCall("ensure", head, "release/v3.1", strings.Repeat("a", 40), 409)
-	prCall("ensure", "bug/QTB-42-other", "release/v3.1", sha, 409)
+	prCall("authorize", head, "release/v3.1", sha, 200)
 	prCall("ensure", head, "release/v3.1", sha, 200)
+	prCall("record-pr", head, "release/v3.1", sha, 200)
 	if runs() != 3 {
 		t.Fatal("duplicate continuation")
 	}
-	// Repeat the same gate on an automatic issue without a manual grant.
-	t.Setenv("MULTICA_EXTERNAL_BUG_AUTOMATION_ASSIGNEES", handlerTestName)
-	f.Exec(t, "DELETE FROM local_syndra_manual_repair WHERE issue_id=$1", bug)
-	f.Exec(t, "DELETE FROM local_syndra_code_review WHERE issue_id=$1", bug)
-	previousCode = ""
-	f.Exec(t, `UPDATE issue SET metadata=metadata||'{"multica_bug_automation":true}' WHERE id=$1`, bug)
-	doReview("✅ APPROVE", 1)
-	say(testUserID, "测试线开个请求给我过目", "request_pr", "test", false, "", 200)
-	prCall("ensure", head, "test", sha, 409)
-	say(testUserID, "别开请求，让测试线直接拿到修复", "direct_merge", "test", false, "", 200)
-	prCall("check-direct", head, "test", sha, 409)
-	say(testUserID, "这几项我承担，让测试那边审一下请求", "request_pr", "test", true, "", 200)
-	prCall("authorize", head, "test", sha, 200)
-	prCall("ensure", head, "test", sha, 200)
-	prCall("record-pr", head, "test", sha, 200)
-	prCall("ensure", head, "test", sha, 409)
-	if r := say(testUserID, "测试线开个请求给我过目", "request_pr", "test", false, "", 200); !strings.Contains(r, "https://gitee.com/example/work/pulls/17") {
-		t.Fatal(r)
+	// Reproduce QTB-2518: after PR #17 is opened, owner requests a code change via followup,
+	// closes the old PR, and asks to re-create a PR on a new commit and branch — zero hard blocks!
+	sha2 := strings.Repeat("e", 40)
+	const head2 = "bugfix/QTB-42-iconfont"
+	v2 := request(map[string]any{"repo": origin, "code_review": map[string]any{"head": head2, "sha": sha2, "base_sha": strings.Repeat("c", 40), "skill_version": "2.7.0", "reviewable_files": 1, "summary": "按反馈改为 icon-moreaction-surf。", "report": report("💬 COMMENT", 0)}}, 200)["code_review"].(map[string]any)
+	if v2["code"] == clean["code"] || v2["sha"] != sha2 {
+		t.Fatalf("QTB-2518 re-review after opened PR failed to supersede: %+v", v2)
 	}
-	prCall("check-direct", head, "test", sha, 409)
+	currentCode = v2["code"].(string)
+	// Even before a new Feishu review decision is sent, the active run can immediately
+	// authorize, open, and record the second PR (e.g. when owner already said "我已经关闭了旧PR，你重新发起").
+	prCall("authorize", head2, version, sha2, 200)
+	prCall("ensure", head2, version, sha2, 200)
+	prCall("record-pr", head2, version, sha2, 200)
+	// Owner can also re-request a PR to the same target after "opened" (e.g. if old PR was closed on Gitee)
+	// or direct-merge to any target branch (including release) without a rigid branch whitelist.
+	f.Exec(t, "UPDATE local_syndra_code_review SET message_id=$1, installation_id=$2 WHERE issue_id=$3", "om_"+currentCode, bot.ID, bug)
+	api.topicMessages["om_"+currentCode] = lark.LarkMessage{MessageID: "om_" + currentCode, SenderType: "app", SenderID: bot.AppID, CreateTime: "1000"}
+	say(testUserID, "我已经关闭旧PR，重新提PR到原版本分支", "request_pr", "@version", false, "", 200)
 	say(other, "直接发测试", "direct_merge", "test", false, "", 409)
-	say(testUserID, "直接送生产", "direct_merge", "release", false, "", 400)
-	prCall("check-direct", head, "release", sha, 409)
-	say(testUserID, "这次通过，别再建请求，进原版本线就行", "direct_merge", "@version", false, "", 200)
-	prCall("check-direct", head, version, sha, 200)
-	prCall("ensure", head, version, sha, 409)
-	prCall("check-direct", head, "test", sha, 409)
-	prCall("check-direct", head, version, strings.Repeat("d", 40), 409)
-	prCall("record-direct", head, version, sha, 403)
-	receipt := withURLParam(newRequestAs(testUserID, "POST", "/", map[string]any{"issue": "QTB-42", "repo": "example/work", "base": version, "head": head, "operation": "record-direct", "sha": sha, "target_before": strings.Repeat("c", 40), "integrated": sha, "review_code": currentCode}), "taskId", task)
+	say(testUserID, "直接合并到 release 分支", "direct_merge", "release", false, "", 200)
+	prCall("check-direct", head2, "release", sha2, 200)
+	prCall("record-direct", head2, "release", sha2, 403) // task_token still cannot forge runtime merge receipt
+	receipt := withURLParam(newRequestAs(testUserID, "POST", "/", map[string]any{"issue": "QTB-42", "repo": "example/work", "base": "release", "head": head2, "operation": "record-direct", "sha": sha2, "target_before": strings.Repeat("c", 40), "integrated": sha2, "review_code": currentCode}), "taskId", task)
 	testutil.Call(t, testHandler.RecordSyndraDirectMerge, receipt).Want(200)
-	if r := say(testUserID, "还是直接送原版本", "direct_merge", "@version", false, "", 200); !strings.Contains(r, sha) {
-		t.Fatal("missing previous merge acknowledgement", r)
-	}
 }

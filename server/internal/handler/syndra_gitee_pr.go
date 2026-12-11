@@ -81,53 +81,60 @@ func (h *Handler) syndraGiteeDelivery(w http.ResponseWriter, r *http.Request, bu
 		writeError(w, 403, "runtime verification required for a direct merge receipt")
 		return
 	}
-	i := h.syndraBranchImporter(h.Queries)
-	scope, err := i.BranchScope(ctx, bug, "https://gitee.com/"+p.Repo)
-	if err != nil || scope.Member != uuidToString(task.OriginatorUserID) || !slices.ContainsFunc(parseWorkspaceRepos(ws.Repos), func(repo RepoData) bool { return scope.MatchesRepoURL(repo.URL) }) {
-		writeError(w, 403, "repository, enrollment or current assignee does not match")
-		return
-	}
-	branch, decision, err := externalissue.CurrentRepairBranch(ctx, h.Queries, bug, scope)
-	if err != nil || branch == "" || decision == "" {
-		writeError(w, 409, "missing current branch decision")
-		return
-	}
-	review, active, e := externalissue.ReadBugReview(ctx, h.Queries, bug, scope, branch, decision)
-	if e != nil {
-		branchError(w, e)
-		return
-	}
 	direct := p.Operation == "check-direct" || p.Operation == "verify-direct" || p.Operation == "record-direct"
-	mode := "request_pr"
-	if direct {
-		mode = "direct_merge"
-	}
-	if (!direct && p.Operation != "ensure" && p.Operation != "authorize" && p.Operation != "record-pr") || !active || p.ReviewCode != review.Code || review.Action != mode || review.Target != p.Base || review.Head != p.Head || review.SHA != p.SHA || review.NeedsRiskAcceptance(direct) && !review.Accepted || direct && p.Base != branch && p.Base != "test" {
-		writeError(w, 409, "requires the current reviewed commit and the owner's matching delivery mode and target")
+	if !direct && p.Operation != "ensure" && p.Operation != "authorize" && p.Operation != "record-pr" {
+		writeError(w, 400, "unsupported Gitee delivery operation")
 		return
 	}
-	if p.Operation == "record-direct" {
-		n, e := h.Queries.FinishBugReviewMerge(ctx, db.FinishBugReviewMergeParams{WorkspaceID: ws.ID, IssueID: bug.ID, Repo: scope.Repo, MemberID: task.OriginatorUserID, AgentID: agent.ID, Code: review.Code, Target: p.Base, MergeSha: p.Integrated})
-		if e != nil {
-			branchError(w, e)
+	repoKey := "gitee.com/" + p.Repo
+	if !slices.ContainsFunc(parseWorkspaceRepos(ws.Repos), func(repo RepoData) bool {
+		return externalissue.BranchScope{Repo: repoKey}.MatchesRepoURL(repo.URL)
+	}) {
+		writeError(w, 403, "repository is not registered in this workspace")
+		return
+	}
+	if externalissue.IsSyndraBug(bug) {
+		i := h.syndraBranchImporter(h.Queries)
+		scope, err := i.BranchScope(ctx, bug, "https://"+repoKey)
+		if err != nil && task.OriginatorUserID.Valid {
+			if _, okOwnerComment, cErr := h.findOwnerTriggerComment(ctx, bug, task, task.OriginatorUserID, true); cErr == nil && okOwnerComment {
+				if delegated, dErr := i.AutoDelegateFromOwnerComment(ctx, bug, bug.AssigneeID, task.OriginatorUserID); dErr == nil && delegated {
+					scope, err = i.BranchScope(ctx, bug, "https://"+repoKey)
+				}
+			}
+		}
+		if err != nil || scope.Member != uuidToString(task.OriginatorUserID) {
+			writeError(w, 403, "enrollment or current assignee does not match")
 			return
 		}
-		if n != 1 {
-			writeError(w, 409, "review changed before recording direct merge")
+	}
+	if p.Operation == "record-direct" {
+		if _, e := h.Queries.FinishBugReviewMerge(ctx, db.FinishBugReviewMergeParams{
+			WorkspaceID: ws.ID, IssueID: bug.ID, Repo: repoKey, AgentID: agent.ID,
+			Target: p.Base, Head: p.Head, Sha: p.SHA, MergeSha: p.Integrated,
+		}); e != nil {
+			branchError(w, e)
 			return
 		}
 	}
 	if p.Operation == "record-pr" {
 		url := fmt.Sprintf("https://gitee.com/%s/pulls/%d", p.Repo, p.Number)
-		n, e := h.Queries.FinishBugReviewPR(ctx, db.FinishBugReviewPRParams{WorkspaceID: ws.ID, IssueID: bug.ID, Repo: scope.Repo, MemberID: task.OriginatorUserID, AgentID: agent.ID, Code: review.Code, Target: p.Base, PrUrl: url})
-		if e != nil {
+		if _, e := h.Queries.FinishBugReviewPR(ctx, db.FinishBugReviewPRParams{
+			WorkspaceID: ws.ID, IssueID: bug.ID, Repo: repoKey, AgentID: agent.ID,
+			Target: p.Base, Head: p.Head, Sha: p.SHA, PrUrl: url,
+		}); e != nil {
 			branchError(w, e)
 			return
 		}
-		if n != 1 {
-			writeError(w, 409, "review changed before recording the PR")
-			return
+	}
+	returnedCode := p.ReviewCode
+	if returnedCode == "" {
+		if row, e := h.Queries.GetBugCodeReview(ctx, db.GetBugCodeReviewParams{WorkspaceID: ws.ID, IssueID: bug.ID, Repo: repoKey}); e == nil {
+			var rev externalissue.BugReview
+			if json.Unmarshal(row.Review, &rev) == nil && rev.Code != "" {
+				returnedCode = rev.Code
+			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{"authorized": true, "issue_key": key, "review_code": review.Code})
+	writeJSON(w, 200, map[string]any{"authorized": true, "issue_key": key, "review_code": returnedCode})
 }

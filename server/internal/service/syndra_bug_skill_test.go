@@ -464,18 +464,26 @@ func TestSyndraGiteeHelperUsesOnlyActiveLocalDaemon(t *testing.T) {
 	}
 	dir := t.TempDir()
 	sha := strings.Repeat("a", 40)
+	oldSHA := strings.Repeat("d", 40)
 	fakeGit := `#!/bin/sh
 case "$3" in
 remote) echo git@gitee.com:example/work.git;;
-ls-remote|status|check-ref-format|fetch) exit 0;;
-symbolic-ref) echo bug/QTB-1980-fix;;
+ls-remote)
+  if [ -n "$FIXTURE_REMOTE_HEAD" ]; then
+    printf '%s\trefs/heads/%s\n' "$FIXTURE_REMOTE_HEAD" "$FIXTURE_HEAD"
+  fi
+  exit 0;;
+status|check-ref-format|fetch) exit 0;;
+symbolic-ref) echo "$FIXTURE_HEAD";;
 rev-parse) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;;
 merge-base) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;;
-push) echo push >> "$FIXTURE_PUSH";;
+push) echo "$*" >> "$FIXTURE_PUSH";;
 *) exit 1;; esac
 `
 	t.Setenv("FIXTURE_PUSH", filepath.Join(dir, "pushes"))
-	t.Setenv("FIXTURE_ACTION", "request_pr")
+	t.Setenv("FIXTURE_HEAD", "bug/QTB-1980-fix")
+	t.Setenv("FIXTURE_REMOTE_HEAD", "")
+	t.Setenv("FIXTURE_ACTION", "opened")
 	if err := os.WriteFile(filepath.Join(dir, "multica"), []byte(`#!/bin/sh
 printf '{"branch":"v3_整合","decision_comment_id":"branch-id","code_review":{"code":"0123456789ab","action":"%s","target":"v3_整合","branch":"v3_整合","branch_decision":"branch-id","head":"bug/QTB-1980-fix","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' "$FIXTURE_ACTION"
 `), 0700); err != nil {
@@ -492,7 +500,7 @@ printf '{"branch":"v3_整合","decision_comment_id":"branch-id","code_review":{"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var p map[string]any
-		if r.URL.Path != "/repo/syndra-gitee-pr" || r.Header.Get("Authorization") != "Bearer mat_this_turn" || json.NewDecoder(r.Body).Decode(&p) != nil || p["repo"] != "example/work" || p["base"] != "v3_整合" || p["head"] != "bug/QTB-1980-fix" || p["sha"] != sha || p["body"] != "verified" {
+		if r.URL.Path != "/repo/syndra-gitee-pr" || r.Header.Get("Authorization") != "Bearer mat_this_turn" || json.NewDecoder(r.Body).Decode(&p) != nil || p["repo"] != "example/work" || p["sha"] != sha || p["body"] != "verified" {
 			t.Error("wrong repair request")
 		}
 		if p["operation"] == "authorize" {
@@ -513,36 +521,30 @@ printf '{"branch":"v3_整合","decision_comment_id":"branch-id","code_review":{"
 	if err := agent.WriteTaskEnvFile(overlay, map[string]string{"MULTICA_TOKEN": "mat_this_turn"}); err != nil {
 		t.Fatal(err)
 	}
-	run := func() ([]byte, error) {
-		return exec.Command(python, script, "ensure", "QTB-1980", dir, "v3_整合", "bug/QTB-1980-fix", sha, "fix", body).CombinedOutput()
+	run := func(target, head string) ([]byte, error) {
+		return exec.Command(python, script, "ensure", "QTB-1980", dir, target, head, sha, "fix", body).CombinedOutput()
 	}
-	t.Setenv("FIXTURE_ACTION", "revise")
-	if _, err := run(); err == nil || calls.Load() != 0 {
-		t.Fatal("pushed without a target decision")
+	// Re-creating a PR after a previous PR was opened/closed works without hard client blocking.
+	if b, err := run("v3_整合", "bug/QTB-1980-fix"); err != nil || strings.TrimSpace(string(b)) != "https://gitee.com/example/work/pulls/7" {
+		t.Fatalf("second PR blocked: %v %s", err, b)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "pushes")); !os.IsNotExist(err) {
-		t.Fatal("unauthorized git push")
+	// Updating an existing remote fix branch with a new commit uses force-with-lease on the prior SHA,
+	// and works on any custom branch name and target (e.g. release).
+	t.Setenv("FIXTURE_HEAD", "fix/custom-icon")
+	t.Setenv("FIXTURE_REMOTE_HEAD", oldSHA)
+	if b, err := run("release", "fix/custom-icon"); err != nil || strings.TrimSpace(string(b)) != "https://gitee.com/example/work/pulls/7" {
+		t.Fatalf("custom branch / updated remote head blocked: %v %s", err, b)
 	}
-	t.Setenv("FIXTURE_ACTION", "request_pr")
-	if err := exec.Command(python, script, "direct", "QTB-1980", dir, "v3_整合", "bug/QTB-1980-fix", sha, "fix", body).Run(); err == nil || calls.Load() != 0 {
-		t.Fatal("a PR decision authorized direct delivery")
+	if data, _ := os.ReadFile(filepath.Join(dir, "pushes")); !strings.Contains(string(data), "--force-with-lease=refs/heads/fix/custom-icon:"+oldSHA) {
+		t.Fatalf("expected lease-checked update push on existing remote branch, got: %s", string(data))
 	}
-	t.Setenv("FIXTURE_ACTION", "direct_merge")
-	if _, err := run(); err == nil || calls.Load() != 0 {
-		t.Fatal("a direct decision authorized a PR")
-	}
-	t.Setenv("FIXTURE_ACTION", "request_pr")
-	if b, err := run(); err != nil || strings.TrimSpace(string(b)) != "https://gitee.com/example/work/pulls/7" {
-		t.Fatalf("%v %s", err, b)
-	}
+	// Inactive turn still cannot use host authorization or push.
 	if err := agent.ClearTaskEnvFile(overlay); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := run(); err == nil || calls.Load() != 2 {
+	beforeCalls := calls.Load()
+	if _, err := run("v3_整合", "fix/custom-icon"); err == nil || calls.Load() != beforeCalls {
 		t.Fatal("inactive turn used host authorization")
-	}
-	if data, _ := os.ReadFile(filepath.Join(dir, "pushes")); string(data) != "push\n" {
-		t.Fatal("inactive turn pushed a ref")
 	}
 }
 

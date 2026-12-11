@@ -185,10 +185,6 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 	}
 	resolved := func(state, branch, decision string) {
 		result["state"], result["branch"], result["decision_comment_id"] = state, branch, decision
-		if manual && branch == "test" {
-			writeError(w, 409, "choose a development branch distinct from test")
-			return
-		}
 		if in.Review != nil {
 			ws, e := h.Queries.GetWorkspace(ctx, bug.WorkspaceID)
 			if e != nil {
@@ -229,10 +225,6 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 	// the branch in the Bug comment thread (or directly via member call), persist
 	// it right here so this exact run can continue immediately without blocking.
 	if in.ConfirmBranch != "" {
-		if manual && in.ConfirmBranch == "test" {
-			writeError(w, 409, "choose a development branch distinct from test")
-			return
-		}
 		candidates := mergeUniqueBranches(externalissue.DecodeBranchCandidates(personal.Candidates), in.Candidates)
 		var commentID pgtype.UUID
 		decisionID := uuidToString(dbid.NewV7())
@@ -251,18 +243,16 @@ func (h *Handler) ResolveSyndraBranch(w http.ResponseWriter, r *http.Request) {
 				writeError(w, 409, "未找到当前负责人在本单的分支确认回复，请先由负责人确认分支")
 				return
 			}
-			ev := externalissue.FeishuBranchEvidence{UserText: ownerComment.Content}
-			// A real human reply comment (TriggerCommentID) may pick any discovered
-			// candidate semantically ("用第二个", "确定使用该分支") or name another ref;
-			// an initial direct run without a trigger comment (e.g. "用 v3.1560 帮我修")
-			// must explicitly contain the branch ref so "帮我修一下" cannot self-confirm.
-			matchCandidates := candidates
+			// A real human reply comment (TriggerCommentID) lets the agent confirm
+			// the branch it understood from the owner's reply without rigid keyword
+			// matching. An initial direct run without a trigger comment (e.g. "帮我修一下")
+			// still checks that the branch ref actually appeared in the request.
 			if !activeTask.TriggerCommentID.Valid || ownerComment.ID != activeTask.TriggerCommentID {
-				matchCandidates = nil
-			}
-			if !ev.SupportsBranch(in.ConfirmBranch, matchCandidates) {
-				writeError(w, 409, "当前负责人的回复尚未明确对应到该分支，请先核对后再确认")
-				return
+				ev := externalissue.FeishuBranchEvidence{UserText: ownerComment.Content}
+				if !ev.SupportsBranch(in.ConfirmBranch, nil) {
+					writeError(w, 409, "当前负责人的回复尚未明确对应到该分支，请先核对后再确认")
+					return
+				}
 			}
 			commentID = ownerComment.ID
 			decisionID = uuidToString(ownerComment.ID)

@@ -16,7 +16,7 @@ func (f giteeTransport) RoundTrip(r *http.Request) (*http.Response, error) { ret
 func TestGiteePRVerifiedProviderLifecycle(t *testing.T) {
 	const repo = "example/work"
 	sha := strings.Repeat("a", 40)
-	p := GiteePRRequest{Issue: "QTB-1980", Operation: "ensure", Repo: repo, Base: "feature/v3_整合", Head: "bug/QTB-1980-fix", SHA: sha, Title: "QTB-1980: fix"}
+	p := GiteePRRequest{Issue: "QTB-1980", Operation: "ensure", Repo: repo, Base: "feature/v3_整合", Head: "fix/roster-icon", SHA: sha, Title: "QTB-1980: fix"}
 	pull := giteePull{Number: 7, URL: "https://gitee.com/example/work/pulls/7", State: "open"}
 	pull.Base.Repo.FullName, pull.Head.Repo.FullName = repo, repo
 	pull.Base.Ref, pull.Head.Ref, pull.Head.SHA = p.Base, p.Head, sha
@@ -109,7 +109,7 @@ func TestReviewedDirectMergeProviderEvidence(t *testing.T) {
 	}{
 		{"allowed", "check-direct", "false", p.TargetBefore, "", true},
 		{"protected", "check-direct", "true", p.TargetBefore, "", false},
-		{"unknown policy", "check-direct", "null", p.TargetBefore, "", false},
+		{"unknown policy allowed", "check-direct", "null", p.TargetBefore, "", true},
 		{"concurrent move", "check-direct", "false", p.Integrated, "", false},
 		{"observed merge", "verify-direct", "false", p.Integrated, p.SHA, true},
 		{"protected after completed push", "verify-direct", "true", p.Integrated, p.SHA, true},

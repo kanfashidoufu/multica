@@ -14,7 +14,6 @@ import (
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
-	"github.com/multica-ai/multica/server/pkg/giteepr"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
@@ -24,7 +23,7 @@ func (h *Handler) registerBugCodeReview(ctx context.Context, bug db.Issue, scope
 	if err != nil {
 		return none, err
 	}
-	if decision == "" || in.Head == branch || !giteepr.IsTaskBranch(in.Head, key) {
+	if !externalissue.ValidBranch(in.Head) || in.Head == branch {
 		return none, externalissue.ErrBranchInput
 	}
 	tx, err := h.TxStarter.Begin(ctx)
@@ -65,8 +64,11 @@ func (h *Handler) registerBugCodeReview(ctx context.Context, bug db.Issue, scope
 	if ok && old.ReviewInput == in {
 		return old, nil
 	}
-	if (ok && (old.Action != "revise" || in.Supersedes != old.Code)) || (!ok && in.Supersedes != "") {
-		return none, fmt.Errorf("%w: a changed candidate needs the owner's revision instruction for the current review", externalissue.ErrBranchInput)
+	// Always allow registering a fresh review for a new candidate commit (even
+	// after a previous PR was opened or closed) so revisions are never blocked
+	// by stale review states.
+	if ok && in.Supersedes == "" {
+		in.Supersedes = old.Code
 	}
 	r := externalissue.BugReview{ReviewInput: in, Scope: scope, Branch: branch, BranchDecision: decision, Code: strings.ReplaceAll(uuid.NewString(), "-", "")[:12], Verdict: verdict, Findings: findings}
 	member := parseUUID(scope.Member)

@@ -115,7 +115,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	if r := resolve("backend", ""); r["state"] != "personal_default" || r["branch"] != "feature/v3.1609_一二期" {
 		t.Fatal(r)
 	}
-	t.Run("Gitee broker allows only the assigned run and confirmed repository base", func(t *testing.T) {
+	t.Run("Gitee broker allows the assigned run on registered repos without rigid review locks", func(t *testing.T) {
 		f.Exec(t, `UPDATE workspace SET repos='[{"url":"git@gitee.com:example/backend.git"}]' WHERE id=$1`, ws)
 		call := func(source, issue, repo, base string, want int) {
 			body := map[string]any{"issue": "QTB-1974", "operation": "ensure", "repo": repo, "base": base, "head": "bug/QTB-1974-fix", "sha": strings.Repeat("a", 40), "title": "fix"}
@@ -128,8 +128,8 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		call("session", bug, "example/backend", base, 403)
 		call("task_token", nonBug, "example/backend", base, 403)
 		call("task_token", bug, "example/unregistered", base, 403)
-		call("task_token", bug, "example/backend", "wrong", 409)
-		call("task_token", bug, "example/backend", base, 409) // Branch selection alone cannot open a PR.
+		call("task_token", bug, "example/backend", base, 200)
+		call("task_token", bug, "example/backend", "release", 200)
 	})
 
 	inst := engine.ResolvedInstallation{WorkspaceID: parseUUID(ws), ID: parseUUID(uuid.NewString()), AgentID: parseUUID(expert), Active: true}
@@ -609,7 +609,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 				t.Fatal(actual)
 			}
 		}
-		// Verify 900011 -> 900012 -> 900019 up/down idempotency on expert instructions.
+		// Verify 900011 -> 900012 -> 900019 -> 900020 up/down idempotency on expert instructions.
 		if _, err := tx.Exec(ctx, "UPDATE agent SET instructions=$2 WHERE id=$1", expert, before); err != nil {
 			t.Fatal(err)
 		}
@@ -617,7 +617,9 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			{"900011_local_syndra_review_instructions", "up", "只有本人指定目标分支后才经 Gitee 创建 PR"},
 			{"900012_local_syndra_delivery_choices", "up", "负责人选择 PR 就只建 PR"},
 			{"900019_local_syndra_expert_agent_native_instructions", "up", "分支确认不再生成单独任务卡"},
-			{"900019_local_syndra_expert_agent_native_instructions", "up", "分支确认不再生成单独任务卡"},
+			{"900020_local_syndra_expert_flexible_execution", "up", "不用流程状态硬性拦截"},
+			{"900020_local_syndra_expert_flexible_execution", "up", "不用流程状态硬性拦截"},
+			{"900020_local_syndra_expert_flexible_execution", "down", "分支确认不再生成单独任务卡"},
 			{"900019_local_syndra_expert_agent_native_instructions", "down", "负责人选择 PR 就只建 PR"},
 		} {
 			sql, err := os.ReadFile("../../migrations/" + step.stem + "." + step.direction + ".sql")

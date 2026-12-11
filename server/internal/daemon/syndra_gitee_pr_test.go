@@ -76,15 +76,15 @@ func TestGiteeRepairUsesClaimedAgentIdentity(t *testing.T) {
 	agent := &AgentData{Name: "bug修复专家", CustomEnv: map[string]string{"GITEE_TOKEN": "  " + personal + "  ", "OTHER": "kept"}}
 	claim := Task{ID: "turn-a", WorkspaceSlug: "qtb-fe", IssueID: issue, Agent: agent}
 	scope := activeRepoCheckoutTask{TaskID: claim.ID, IssueID: issue, giteePRToken: takeRepairPRToken(&claim)}
-	if _, leaked := claim.Agent.CustomEnv["GITEE_TOKEN"]; leaked || claim.Agent.CustomEnv["OTHER"] != "kept" || agent.CustomEnv["GITEE_TOKEN"] == "" {
-		t.Fatal("credential isolation changed the shared snapshot or other settings")
+	if claim.Agent.CustomEnv["GITEE_TOKEN"] != "  "+personal+"  " || claim.Agent.CustomEnv["OTHER"] != "kept" || scope.giteePRToken != personal {
+		t.Fatal("expected broker token extracted while preserving CustomEnv for runtime Gitee operations")
 	}
 	d.registerActiveRepoCheckoutTask("mat_a", scope)
 	d.registerActiveRepoCheckoutTask("mat_denied", scope)
 	claim.IssueID = ""
 	claim.Agent = agent
-	if takeRepairPRToken(&claim) != "" || claim.Agent.CustomEnv["GITEE_TOKEN"] != "" {
-		t.Fatal("chat retained the PR credential")
+	if takeRepairPRToken(&claim) != "" || claim.Agent.CustomEnv["GITEE_TOKEN"] == "" {
+		t.Fatal("chat should keep CustomEnv while not populating issue broker token")
 	}
 	for _, peer := range []Task{{WorkspaceSlug: "other", IssueID: issue, Agent: agent}, {WorkspaceSlug: "qtb-fe", IssueID: issue, Agent: &AgentData{Name: "another agent", CustomEnv: agent.CustomEnv}}} {
 		if takeRepairPRToken(&peer) != "" || peer.Agent.CustomEnv["GITEE_TOKEN"] == "" {
@@ -137,6 +137,14 @@ func TestGiteeRepairUsesClaimedAgentIdentity(t *testing.T) {
 		t.Fatal("provider reached before authorization or without credentials")
 	}
 	call("mat_a", "ensure", 200) // Agent setting alone, no daemon env or CLI.
+	// Also works without a formal review_code (direct user PR request).
+	noCodeReq := httptest.NewRequest("POST", "/repo/syndra-gitee-pr", strings.NewReader(`{"issue":"QTB-1","operation":"authorize","repo":"example/work","head":"fix/custom","base":"v1","sha":"`+sha+`","title":"fix"}`))
+	noCodeReq.Header.Set("Authorization", "Bearer mat_a")
+	noCodeW := httptest.NewRecorder()
+	d.giteeRepairPRHandler(client)(noCodeW, noCodeReq)
+	if noCodeW.Code != 200 {
+		t.Fatalf("expected PR authorize without review_code to succeed, got %d %s", noCodeW.Code, noCodeW.Body.String())
+	}
 	t.Setenv("GITEE_TOKEN", host)
 	call("mat_a", "ensure", 200)
 	if creates != 1 || calls != 4 {

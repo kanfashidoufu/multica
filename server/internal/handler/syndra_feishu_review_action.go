@@ -61,7 +61,7 @@ func (in expertReviewChoice) decision(v externalissue.BugReview, text string) (*
 		if d.Target == "@version" {
 			d.Target = v.Branch
 		}
-		if !externalissue.ValidBranch(d.Target) || d.Target == v.Head || (in.Action == "direct_merge" && d.Target != "test" && d.Target != v.Branch) {
+		if !externalissue.ValidBranch(d.Target) || d.Target == v.Head {
 			return nil, false
 		}
 		if in.AcceptRisk {
@@ -154,7 +154,7 @@ func (h *Handler) SyndraFeishuReview(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.Unmarshal(t.delivery.Config, &binding)
 	for _, row := range rows {
-		if row.InstallationID != t.inst.ID || !row.MessageID.Valid {
+		if row.InstallationID.Valid && row.InstallationID != t.inst.ID {
 			continue
 		}
 		var v externalissue.BugReview
@@ -185,17 +185,22 @@ func (h *Handler) SyndraFeishuReview(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		o := expertReviewOption{Code: v.Code, Repo: row.Repo, Branch: branch, SHA: v.SHA, Summary: v.Summary, Verdict: v.Verdict, Findings: v.Findings, Action: v.Action, Target: v.Target, Accepted: v.Accepted, PRURL: v.PRURL, MergeSHA: v.MergeSHA}
-		// A stale quote of a previous review notice stays read-only for clarification.
-		// Normal replies in the Bug's own topic thread, direct DMs, quotes of the
-		// current review notice, or replies to a verified recent bot follow-up can act.
-		recentNonReviewFollowup := t.topicKey() != "" && binding.Root != "" && m.RootID == binding.Root && prior != "" && !strings.Contains(prior, "评审编号：")
-		if text != "" && (m.ParentID == "" || m.ParentID == binding.Root || m.ParentID == row.MessageID.String || strings.Contains(prior, v.Code) || recentNonReviewFollowup) {
-			o.Snapshot = expertSnapshot(t, m, text, "review", in.Issue, row.Repo, v.Code, v.SHA, id, row.MessageID.String, v.Action, v.Target, strconv.FormatBool(v.Accepted), prior)
+		noticeID := ""
+		if row.MessageID.Valid {
+			noticeID = row.MessageID.String
+		}
+		// Only keep explicit quotes of a different (superseded) review card read-only;
+		// normal topic replies, DMs, quotes of the current review, or replies to
+		// recent bot follow-ups can all act on the current review.
+		quotedStaleReview := m.ParentID != "" && m.ParentID != binding.Root && (noticeID == "" || m.ParentID != noticeID) &&
+			strings.Contains(prior, "评审编号：") && !strings.Contains(prior, v.Code)
+		if text != "" && !quotedStaleReview {
+			o.Snapshot = expertSnapshot(t, m, text, "review", in.Issue, row.Repo, v.Code, v.SHA, id, noticeID, v.Action, v.Target, strconv.FormatBool(v.Accepted), prior)
 		}
 		options = append(options, o)
 		if o.Snapshot != "" && o.Snapshot == in.Snapshot {
 			selected = v
-			selectedNotice = row.MessageID.String
+			selectedNotice = noticeID
 		}
 	}
 	if r.Method == http.MethodGet {
@@ -253,22 +258,24 @@ func (h *Handler) SyndraFeishuReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.Expected, d.Notice = &selected, selectedNotice
-	// A stale message sent before this review was delivered is not a decision
-	// about it, even if the chat worker happened to run later.
-	notice, err := h.LarkAPIClient.GetMessage(ctx, creds, selectedNotice)
-	if err != nil {
-		writeError(w, 503, "暂时无法核实评审通知")
-		return
-	}
-	sent, e := strconv.ParseInt(m.CreateTime, 10, 64)
-	if e != nil || len(notice) != 1 || notice[0].MessageID != selectedNotice || notice[0].Deleted || notice[0].SenderType != "app" || notice[0].SenderID == "" || !slices.Contains([]string{t.inst.AppID, t.inst.BotOpenID}, notice[0].SenderID) {
-		writeError(w, 409, "无法核实本轮评审通知")
-		return
-	}
-	at, e := strconv.ParseInt(notice[0].CreateTime, 10, 64)
-	if e != nil || at <= 0 || sent < at {
-		writeError(w, 409, "这条消息早于当前评审")
-		return
+	// When a Feishu notice ID is linked, ensure a stale message sent before this
+	// review was delivered cannot act on it.
+	if selectedNotice != "" {
+		notice, err := h.LarkAPIClient.GetMessage(ctx, creds, selectedNotice)
+		if err != nil {
+			writeError(w, 503, "暂时无法核实评审通知")
+			return
+		}
+		sent, e := strconv.ParseInt(m.CreateTime, 10, 64)
+		if e != nil || len(notice) != 1 || notice[0].MessageID != selectedNotice || notice[0].Deleted || notice[0].SenderType != "app" || notice[0].SenderID == "" || !slices.Contains([]string{t.inst.AppID, t.inst.BotOpenID}, notice[0].SenderID) {
+			writeError(w, 409, "无法核实本轮评审通知")
+			return
+		}
+		at, e := strconv.ParseInt(notice[0].CreateTime, 10, 64)
+		if e != nil || at <= 0 || sent < at {
+			writeError(w, 409, "这条消息早于当前评审")
+			return
+		}
 	}
 	inst := engine.ResolvedInstallation{ID: t.inst.ID, WorkspaceID: t.ws.ID, AgentID: t.inst.AgentID}
 	_, reply, err := i.DelegateManualRepair(ctx, bug, t.inst.AgentID, t.user, d, &externalissue.RepairChatRequest{TaskID: t.delivery.TaskID, Text: text, CheckTurn: func(q *db.Queries) error {

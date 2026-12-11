@@ -149,7 +149,7 @@ func TestBugAutomationImportPilotAndRepeatedSync(t *testing.T) {
 			}
 			if !strings.Contains(issue.Description.String, bugAutomationAcceptance) ||
 				!strings.Contains(issue.Description.String, "qtb-local-code-review") ||
-				!strings.Contains(issue.Description.String, "未选择时不发布") {
+				!strings.Contains(issue.Description.String, "不擅自推送或合并") {
 				t.Fatal("missing review and publication policy")
 			}
 			_, err = q.UpdateIssueStatus(ctx, db.UpdateIssueStatusParams{ID: issue.ID, WorkspaceID: issue.WorkspaceID, Status: "blocked"})

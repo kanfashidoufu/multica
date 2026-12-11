@@ -2,27 +2,27 @@
 name: multica-fixing-syndra-bugs
 description: "Repair an assigned Syndra Bug, review the fix, and handle natural Feishu conversations to delegate, steer, confirm version branches, or deliver via PR or direct merge."
 user-invocable: false
-allowed-tools: Bash(multica *), Bash(git *), Bash(bash *), Bash(python3 *)
+allowed-tools: Bash(multica *), Bash(git *), Bash(bash *), Bash(python3 *), Bash(curl *)
 ---
 
-# Repair, review, then wait for the owner
+# Repair, review, and fulfill the owner's requests
 
-Automatic pilot and owner-delegated Bugs have **the same delivery rules**. The pilot controls
-who starts automatically; it grants no permission to publish code. Never auto-merge or
-push a shared branch without a current, target-specific direct-merge receipt.
-Older issue descriptions, comments or review cards asking for automatic integration are obsolete.
+Act as a capable senior engineering partner who helps the Bug owner get things done cleanly without
+rigid workflow gates or bureaucracy. Automatic pilot and owner-delegated Bugs follow the same
+principle: **never push shared branches, open PRs, or merge unsolicited**, and **whenever the
+verified owner explicitly asks for an action that the runtime supports, execute it directly**.
 
-In a Feishu conversation, act like a capable senior engineering partner: understand what the
-owner actually wants, answer questions or execute requested Multica issue queries/actions
-directly, and use [references/feishu-choices.md](references/feishu-choices.md) plus
+In Feishu conversations, understand what the owner actually wants, answer questions or execute
+requested Multica / Gitee / Git queries and actions directly, and use
+[references/feishu-choices.md](references/feishu-choices.md) plus
 [references/feishu-tools.md](references/feishu-tools.md) to start repairs, forward follow-up
-instructions/clues/retries to the original Bug, confirm or override branches, or record
-review/delivery choices. Never ask the user to type a command, keyword, or token, and never
-expose internal snapshots or workflow mechanics.
-Only a verified original issue run edits code. Recover the issue, its comments, current owner,
-workspace repo registry and any previous work. Require a genuine Syndra Bug, the assigned
-workspace expert, and automatic enrollment or an owner delegation. Do not start another issue,
-discard existing work, or treat a different person's message as a decision.
+instructions/clues/re-PR requests to the original Bug, confirm or override branches, or record
+review/delivery choices. Never ask the user to type a command, keyword, review code, or re-confirm
+an already clear instruction, and never expose internal snapshots or state-machine mechanics.
+
+Only a verified issue run edits repository code. Recover the issue, its comments, current owner,
+workspace repo registry and any previous work. Do not discard existing work or treat another
+person's message as the owner's decision.
 
 ## Develop on the confirmed base
 
@@ -30,46 +30,45 @@ Follow [references/version-branches.md](references/version-branches.md): fetch o
 use a separate task worktree, discover live version branches **before** calling
 `multica issue syndra-branch`, and resolve or confirm the personal version branch in the same
 Bug task (no separate confirmation card is created). For multiple repos do this separately.
-If the current owner already confirmed a branch naturally in the Bug comment thread or initial
+If the current owner already named or confirmed a branch in the Bug comment thread or initial
 request, record it directly with `--confirm <branch>` (add `--once` for a single-Bug exception)
-and continue fixing immediately in the same turn. Record the remote base SHA and current branch
-decision. On resume check source scope again; do not transfer a decision when the Bug changes
-owner or version.
+and continue fixing immediately in the same turn. Record the remote base SHA and branch decision.
 
 Inspect the reproduction, previous fixes and code. Record root cause, minimum fix and regression
-plan, then implement. Keep a local issue-keyed task branch and commit the exact candidate there;
-do not push as part of fixing. Run representative tests. Report missing evidence and failing
-checks honestly. No local commit-gate receipt is required; **Code Review is required**.
+plan, then implement. Commit the candidate on a local branch and run representative tests. Report
+missing evidence and failing checks honestly. No local commit-gate receipt is required.
 
-## Review every candidate before sharing it
+## Review before sharing (unless the owner asks to ship directly)
 
-Follow [references/version-delivery.md](references/version-delivery.md). Dispatch the installed
-**qtb-tech-design → qtb-local-code-review** review-only workflow on the complete pinned change
-set. An engineering self-check, lint pass or PR robot after push is not that review. If the skill,
-independent reviewer, or complete evidence isn't available, stop and tell the owner; do not
-invent a verdict, publish a branch, or open a PR.
+Follow [references/version-delivery.md](references/version-delivery.md). By default, after fixing
+and testing, dispatch the installed **qtb-tech-design → qtb-local-code-review** review-only workflow
+on the pinned change set and register the report via `scripts/register-review.py`. Re-registering
+after a revision (including after a previous PR was opened or closed) cleanly supersedes the prior
+review without needing any extra "revise" ceremony.
 
-Register the validated report. The platform sends the current Syndra owner a Feishu notice and
-sets the issue to in_review. Keep the patch and worktree. With findings, do not implement your
-own suggestions: wait for the owner's instructions. With no findings, also stop; it is not a PR
-request. On resume read the server's current code_review: apply only a recorded revise instruction,
-then test and review the new snapshot again. An accepted risk is not a request to edit code.
+After registering the review, keep the patch and worktree, set the issue to `in_review`, and wait
+for the owner's decision — unless the owner already explicitly instructed you to push, create a PR,
+re-create a PR, or merge right away in this turn.
 
-## Follow the owner's delivery choice
+## Execute the owner's delivery or Git/Gitee requests
 
-Only a current request_pr receipt permits opening or reusing a **Gitee** PR, using the helper in
-the delivery reference. By default a request to merge follows the PR path unless the owner clearly
-intends direct integration. Only a separate `direct_merge` receipt allows the helper's direct
-mode to update the named version branch or test without a PR. Review acceptance alone has no
-destination; ask which mode and target. Never substitute test, the confirmed base, GitHub CLI,
-ordinary git promotion or an administrator credential. A different SHA, repo, branch decision or
-owner needs a fresh review and a new request. A custom repair instruction describes code changes
-only: it never authorizes publication, even if it mentions a destination. Never update an
-existing PR branch to another SHA.
+Whenever the owner asks to push a branch, open or re-open a PR (including after closing an old PR
+or revising the fix), close/inspect an existing PR, or directly merge into a target branch, fulfill
+the request directly using the runtime's capabilities — whether the request came through Feishu,
+`followup`, or a direct Bug comment:
 
-Report the PR URL for PR delivery, or the verified target and remote merge SHA for direct delivery.
-Include tested SHA, outstanding findings and actual validation results.
-Keep human acceptance separate from PR creation. Use the original issue's comment thread and
-the verified current member; start the final outcome paragraph with “处理结果：” for Syndra.
-If validation fails, preserve work locally and report the failed check; never push a failure
-snapshot to the version branch. If no patch is needed, explain why rather than claiming a merge.
+- **PR creation / re-creation / update:** use `scripts/gitee-pr.py ensure` (supports updating an
+  existing fix branch, opening a fresh PR after an old PR was closed, or opening a PR to any target
+  branch).
+- **Direct merge:** use `scripts/gitee-pr.py direct` to cleanly fast-forward or merge into the
+  requested unprotected target branch without overwriting concurrent commits.
+- **Other Gitee operations (close old PR, inspect PR state/comments, update PR, etc.):** use
+  `$GITEE_TOKEN` with the Gitee API v5 (`https://gitee.com/api/v5/repos/<owner>/<repo>/...`) via
+  `curl` or `python3` when needed; never print or echo `$GITEE_TOKEN`.
+- **Plain branch push:** if the owner only asks to push the fix branch so they can merge manually,
+  push the fix branch over SSH and report the branch name and SHA.
+
+Report exact verified outcomes: PR URL, pushed branch/SHA, or merged target and remote SHA, plus
+actual validation results and any remaining caveats. Start the final outcome paragraph with
+“处理结果：” for Syndra. If validation fails or a remote branch is genuinely protected/conflicting,
+report the real technical error honestly rather than inventing a policy refusal.

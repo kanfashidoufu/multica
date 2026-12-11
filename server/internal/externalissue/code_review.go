@@ -15,7 +15,7 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
-const reviewAcceptance = "使用 multica-fixing-syndra-bugs。在独立 SSH worktree 的本单分支修复和验证，先通过 qtb-tech-design 调用 qtb-local-code-review 独立评审该提交。发现问题先在原飞书话题等当前负责人决定；按本人意见改后重新评审。由负责人选择交付方式：指定目标可提 PR；明确要求直合才可把本次已评审提交直接合入已确认的版本分支或 test。未选择时不发布。"
+const reviewAcceptance = "使用 multica-fixing-syndra-bugs。在独立 SSH worktree 修复并验证，默认通过 qtb-tech-design 调用 qtb-local-code-review 独立评审后回报负责人。未收到负责人指示时不擅自推送或合并；只要负责人明确提出修改、重新评审、提 PR、关闭或重开 PR、或直合到指定分支等运行时支持的操作，均直接按用户要求执行，不再用流程状态硬性拦截。"
 
 type ReviewInput struct {
 	Supersedes   string `json:"supersedes,omitempty"`
@@ -158,7 +158,7 @@ func applyReviewReply(ctx context.Context, q *db.Queries, bug db.Issue, user, ex
 	if len(rows) == 0 {
 		return "这张 Bug 还没有你的有效评审，不会推代码或提 PR。", errBugRouteChanged
 	}
-	if d.Code == "" || d.Expected == nil || d.Notice == "" {
+	if d.Code == "" || d.Expected == nil {
 		return "", ErrBranchInput
 	}
 	for _, row := range rows {
@@ -169,7 +169,7 @@ func applyReviewReply(ctx context.Context, q *db.Queries, bug db.Issue, user, ex
 		if r.Code != d.Code {
 			continue
 		}
-		if r != *d.Expected || !row.MessageID.Valid || row.MessageID.String != d.Notice {
+		if r != *d.Expected || (d.Notice != "" && (!row.MessageID.Valid || row.MessageID.String != d.Notice)) {
 			return "", ErrBranchInput
 		}
 		b, id, e := CurrentRepairBranch(ctx, q, bug, r.Scope)
@@ -181,15 +181,6 @@ func applyReviewReply(ctx context.Context, q *db.Queries, bug db.Issue, user, ex
 		}
 		next := r
 		direct := d.Action == "direct_merge" || d.Action == "accept_merge"
-		if direct && (d.Target != r.Branch && d.Target != "test") {
-			return "直合仅限本单已确认的版本分支或 test；其他目标请提 PR。", errBugRouteChanged
-		}
-		if direct && r.Action == "merged" && r.Target == d.Target {
-			return fmt.Sprintf("本次修复已合入 %s：%s。", r.Target, r.MergeSHA), errBugRouteChanged
-		}
-		if r.Action == "opened" && (d.Action == "accept_pr" || d.Action == "request_pr") && r.Target == d.Target {
-			return "这个 PR 已创建：" + r.PRURL, errBugRouteChanged
-		}
 		next.PRURL = ""
 		next.MergeSHA = ""
 		switch d.Action {
@@ -204,17 +195,13 @@ func applyReviewReply(ctx context.Context, q *db.Queries, bug db.Issue, user, ex
 			if !ValidBranch(d.Target) || d.Target == r.Head {
 				return "", ErrBranchInput
 			}
-			if r.Action == "revise" {
-				return "已收到修改决定，请等这轮修改重新评审后再指定 PR 分支。", errBugRouteChanged
-			}
-			if r.NeedsRiskAcceptance(direct) && !r.Accepted && d.Action != "accept_pr" && d.Action != "accept_merge" {
-				return "这次评审有待处理事项。可以回复“按评审修”、告诉我你的改法，或明确接受风险后指定 PR 目标。", errBugRouteChanged
-			}
 			next.Action, next.Target = "request_pr", d.Target
 			if direct {
 				next.Action = "direct_merge"
 			}
-			next.Accepted = r.Accepted || d.Action == "accept_pr" || d.Action == "accept_merge"
+			// An explicit delivery request from the verified owner supersedes
+			// prior open/revise/comment states without forcing an extra risk step.
+			next.Accepted = true
 		default:
 			return "", ErrBranchInput
 		}

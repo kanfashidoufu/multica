@@ -26,20 +26,26 @@ func (q *Queries) ClearBugCodeReviews(ctx context.Context, arg ClearBugCodeRevie
 }
 
 const finishBugReviewMerge = `-- name: FinishBugReviewMerge :execrows
-UPDATE local_syndra_code_review SET review=review || jsonb_build_object('action','merged'::text,'merge_sha',$6::text)
-WHERE workspace_id=$1 AND issue_id=$2 AND repo=$3 AND member_id=$4 AND agent_id=$5
-AND review->>'code'=$7::text AND review->>'action'='direct_merge' AND review->>'target'=$8::text
+UPDATE local_syndra_code_review
+SET review = review || jsonb_build_object(
+	'action', 'merged'::text,
+	'target', $5::text,
+	'head', $6::text,
+	'sha', $7::text,
+	'merge_sha', $8::text
+)
+WHERE workspace_id=$1 AND issue_id=$2 AND repo=$3 AND agent_id=$4
 `
 
 type FinishBugReviewMergeParams struct {
 	WorkspaceID pgtype.UUID `json:"workspace_id"`
 	IssueID     pgtype.UUID `json:"issue_id"`
 	Repo        string      `json:"repo"`
-	MemberID    pgtype.UUID `json:"member_id"`
 	AgentID     pgtype.UUID `json:"agent_id"`
-	MergeSha    string      `json:"merge_sha"`
-	Code        string      `json:"code"`
 	Target      string      `json:"target"`
+	Head        string      `json:"head"`
+	Sha         string      `json:"sha"`
+	MergeSha    string      `json:"merge_sha"`
 }
 
 func (q *Queries) FinishBugReviewMerge(ctx context.Context, arg FinishBugReviewMergeParams) (int64, error) {
@@ -47,11 +53,11 @@ func (q *Queries) FinishBugReviewMerge(ctx context.Context, arg FinishBugReviewM
 		arg.WorkspaceID,
 		arg.IssueID,
 		arg.Repo,
-		arg.MemberID,
 		arg.AgentID,
-		arg.MergeSha,
-		arg.Code,
 		arg.Target,
+		arg.Head,
+		arg.Sha,
+		arg.MergeSha,
 	)
 	if err != nil {
 		return 0, err
@@ -60,20 +66,26 @@ func (q *Queries) FinishBugReviewMerge(ctx context.Context, arg FinishBugReviewM
 }
 
 const finishBugReviewPR = `-- name: FinishBugReviewPR :execrows
-UPDATE local_syndra_code_review SET review=review || jsonb_build_object('action','opened'::text,'pr_url',$6::text)
-WHERE workspace_id=$1 AND issue_id=$2 AND repo=$3 AND member_id=$4 AND agent_id=$5
-AND review->>'code'=$7::text AND review->>'action'='request_pr' AND review->>'target'=$8::text
+UPDATE local_syndra_code_review
+SET review = review || jsonb_build_object(
+	'action', 'opened'::text,
+	'target', $5::text,
+	'head', $6::text,
+	'sha', $7::text,
+	'pr_url', $8::text
+)
+WHERE workspace_id=$1 AND issue_id=$2 AND repo=$3 AND agent_id=$4
 `
 
 type FinishBugReviewPRParams struct {
 	WorkspaceID pgtype.UUID `json:"workspace_id"`
 	IssueID     pgtype.UUID `json:"issue_id"`
 	Repo        string      `json:"repo"`
-	MemberID    pgtype.UUID `json:"member_id"`
 	AgentID     pgtype.UUID `json:"agent_id"`
-	PrUrl       string      `json:"pr_url"`
-	Code        string      `json:"code"`
 	Target      string      `json:"target"`
+	Head        string      `json:"head"`
+	Sha         string      `json:"sha"`
+	PrUrl       string      `json:"pr_url"`
 }
 
 func (q *Queries) FinishBugReviewPR(ctx context.Context, arg FinishBugReviewPRParams) (int64, error) {
@@ -81,11 +93,11 @@ func (q *Queries) FinishBugReviewPR(ctx context.Context, arg FinishBugReviewPRPa
 		arg.WorkspaceID,
 		arg.IssueID,
 		arg.Repo,
-		arg.MemberID,
 		arg.AgentID,
-		arg.PrUrl,
-		arg.Code,
 		arg.Target,
+		arg.Head,
+		arg.Sha,
+		arg.PrUrl,
 	)
 	if err != nil {
 		return 0, err
