@@ -2,7 +2,10 @@ import { createStore } from "zustand/vanilla";
 import { useStore } from "zustand";
 import type { DaemonConfigStatus, DaemonSetupTarget } from "../runtimes/commands";
 
+export type AppConfigLoadStatus = "idle" | "loading" | "ready" | "error";
+
 interface ConfigState {
+  configStatus: AppConfigLoadStatus;
   cdnDomain: string;
   attachmentPublicUrl: string;
   // True when cdnDomain serves private content via time-bounded signed URLs
@@ -15,6 +18,9 @@ interface ConfigState {
   larkAppId: string;
   larkAuthorizeUrl: string;
   releaseRepository: string;
+  // Explicit self-host opt-in for RFC 1918 IPv4 CLI callback hosts. Defaults
+  // to false so only loopback hosts (localhost, 127.0.0.1, [::1]) are accepted.
+  allowPrivateCliCallback: boolean;
   daemonServerUrl: string;
   daemonAppUrl: string;
   daemonConfigStatus: DaemonConfigStatus;
@@ -56,6 +62,7 @@ interface ConfigState {
   // servers and off when the operator turned it off: no Browse entry, no
   // store requests.
   themeStoreEnabled: boolean;
+  setConfigStatus: (status: AppConfigLoadStatus) => void;
   setCdnConfig: (config: { cdnDomain: string; cdnSigned?: boolean }) => void;
   setAttachmentPublicUrl: (url?: string) => void;
   setAuthConfig: (config: {
@@ -65,6 +72,7 @@ interface ConfigState {
     larkAppId?: string;
     larkAuthorizeUrl?: string;
     releaseRepository?: string;
+    allowPrivateCliCallback?: boolean;
     workspaceCreationDisabled?: boolean;
     vcsIntegrationAvailable?: boolean;
   }) => void;
@@ -85,6 +93,7 @@ interface ConfigState {
 }
 
 export const configStore = createStore<ConfigState>((set) => ({
+  configStatus: "idle",
   cdnDomain: "",
   attachmentPublicUrl: "",
   cdnSigned: false,
@@ -94,6 +103,7 @@ export const configStore = createStore<ConfigState>((set) => ({
   larkAppId: "",
   larkAuthorizeUrl: "",
   releaseRepository: "",
+  allowPrivateCliCallback: false,
   daemonServerUrl: "",
   daemonAppUrl: "",
   daemonConfigStatus: "loading",
@@ -108,6 +118,7 @@ export const configStore = createStore<ConfigState>((set) => ({
   issueCreatePropertiesSupported: false,
   commentDeleteKeepRepliesSupported: false,
   themeStoreEnabled: false,
+  setConfigStatus: (configStatus) => set({ configStatus }),
   setCdnConfig: ({ cdnDomain, cdnSigned = false }) => set({ cdnDomain, cdnSigned }),
   setAttachmentPublicUrl: (url = "") => set({ attachmentPublicUrl: url }),
   setAuthConfig: ({
@@ -117,6 +128,7 @@ export const configStore = createStore<ConfigState>((set) => ({
     larkAppId = "",
     larkAuthorizeUrl = "",
     releaseRepository = "",
+    allowPrivateCliCallback = false,
     workspaceCreationDisabled = false,
     vcsIntegrationAvailable = false,
   }) =>
@@ -127,6 +139,7 @@ export const configStore = createStore<ConfigState>((set) => ({
       larkAppId,
       larkAuthorizeUrl,
       releaseRepository,
+      allowPrivateCliCallback,
       workspaceCreationDisabled,
       vcsIntegrationAvailable,
     }),

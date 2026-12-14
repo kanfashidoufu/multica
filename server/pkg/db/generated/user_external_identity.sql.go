@@ -12,7 +12,7 @@ import (
 )
 
 const getUserByExternalIdentity = `-- name: GetUserByExternalIdentity :one
-SELECT u.id, u.name, u.email, u.avatar_url, u.created_at, u.updated_at, u.onboarded_at, u.onboarding_questionnaire, u.cloud_waitlist_email, u.cloud_waitlist_reason, u.starter_content_state, u.language, u.profile_description, u.timezone, u.whats_new_seen_version, u.star_prompt_shown_count, u.star_prompt_last_shown_at, u.star_prompt_starred_at
+SELECT u.id, u.name, u.email, u.avatar_url, u.created_at, u.updated_at, u.onboarded_at, u.onboarding_questionnaire, u.cloud_waitlist_email, u.cloud_waitlist_reason, u.starter_content_state, u.language, u.profile_description, u.timezone, u.whats_new_seen_version, u.star_prompt_shown_count, u.star_prompt_last_shown_at, u.star_prompt_starred_at, u.deleted_at, u.github_user_id, u.github_login, u.git_name, u.git_email
 FROM user_external_identity x
 JOIN "user" u ON u.id = x.user_id
 WHERE x.provider = $1
@@ -66,6 +66,11 @@ func (q *Queries) GetUserByExternalIdentity(ctx context.Context, arg GetUserByEx
 		&i.StarPromptShownCount,
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
+		&i.DeletedAt,
+		&i.GithubUserID,
+		&i.GithubLogin,
+		&i.GitName,
+		&i.GitEmail,
 	)
 	return i, err
 }

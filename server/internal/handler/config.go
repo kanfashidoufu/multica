@@ -34,6 +34,10 @@ type AppConfig struct {
 	LarkAppID         string `json:"lark_app_id,omitempty"`
 	LarkAuthorizeURL  string `json:"lark_authorize_url,omitempty"`
 	ReleaseRepository string `json:"release_repository,omitempty"`
+	// AllowPrivateCliCallback mirrors ALLOW_PRIVATE_CLI_CALLBACK so self-hosted
+	// deployments on a private LAN can explicitly opt in to RFC 1918 IPv4 CLI
+	// callbacks. Omitted when false so loopback-only remains the safe default.
+	AllowPrivateCliCallback bool `json:"allow_private_cli_callback,omitempty"`
 	// WorkspaceCreationDisabled mirrors the server-side
 	// DISABLE_WORKSPACE_CREATION env var so the UI can hide every
 	// "Create workspace" affordance on self-hosted instances. Omitted
@@ -151,6 +155,7 @@ func (h *Handler) GetConfig(w http.ResponseWriter, r *http.Request) {
 		LarkAppID:                          larkAppID,
 		LarkAuthorizeURL:                   larkAuthorizeURL,
 		ReleaseRepository:                  publicReleaseRepository(),
+		AllowPrivateCliCallback:            os.Getenv("ALLOW_PRIVATE_CLI_CALLBACK") == "true",
 		WorkspaceCreationDisabled:          os.Getenv("DISABLE_WORKSPACE_CREATION") == "true",
 	}
 	if h.Storage != nil {
