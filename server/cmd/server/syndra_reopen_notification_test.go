@@ -82,8 +82,8 @@ func TestSyndraReopenedAssignmentNotifiesTopicOnce(t *testing.T) {
 	if marked("issue_assigned") != 1 {
 		t.Error("the surviving alert lost the reopen context")
 	}
-	if got := count(testUserID, expert.Name()) - watchBefore; got != 1 {
-		t.Errorf("watcher missed status change: %d", got)
+	if got := count(testUserID, expert.Name()) - watchBefore; got != 0 {
+		t.Errorf("bystander watcher should not receive legacy status_changed in expert topic: %d", got)
 	}
 	if got := count(dev, "lark") - unifiedBefore; got != 2 {
 		t.Errorf("unified channel should retain distinct assignment and opted-in status: %d", got)

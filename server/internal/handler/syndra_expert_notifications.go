@@ -24,6 +24,22 @@ type SyndraExpertNotifications struct{ Handler *Handler }
 func (c SyndraExpertNotifications) Name() string              { return "syndra_expert_feishu" }
 func (c SyndraExpertNotifications) PreferenceChannel() string { return "lark" }
 
+// AllowsInboxEvent restricts the Bug Feishu topic inbox channel to the initial
+// issue assignment card and genuine reopen notices. Legacy Multica inbox
+// broadcasts (unassigned, assignee_changed, ordinary status_changed,
+// priority/date updates, reactions, generic new_comment/mentioned,
+// agent_blocked, task_failed) stay in the Multica inbox and never flood the
+// Feishu Bug topic; direct agent replies are delivered by StartTaskReplies.
+func (c SyndraExpertNotifications) AllowsInboxEvent(notifType string, details json.RawMessage) bool {
+	if notifType == "issue_assigned" {
+		return true
+	}
+	if notifType == "status_changed" && c.CoalescedInboxID(notifType, details).Valid {
+		return true
+	}
+	return false
+}
+
 // Both rows keep their own preferences. If assignment is muted, the enabled
 // status row can still claim the key; no time window or message-text matching.
 func (SyndraExpertNotifications) CoalescedInboxID(kind string, details json.RawMessage) pgtype.UUID {
@@ -64,12 +80,22 @@ func (c SyndraExpertNotifications) MatchesIssue(ctx context.Context, workspace, 
 	return externalissue.IsWorkspaceBugExpert(ctx, q, agent, workspace)
 }
 
+type expertReviewLink struct {
+	Repo string
+	Code string
+}
+
 type expertSendOptions struct {
 	start        *repairStartNotice
 	overrideText string
+	taskReply    bool
+	reviewLinks  []expertReviewLink
 }
 
 func (c SyndraExpertNotifications) Send(ctx context.Context, msg notifications.NotificationMessage) error {
+	if !c.AllowsInboxEvent(msg.Type, msg.Details) {
+		return nil
+	}
 	return c.send(ctx, msg, msg.InboxItemID, expertSendOptions{})
 }
 
@@ -157,7 +183,7 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 	// Terminal completion/closure notices for existing topics are delivered by
 	// RunIssueClosures. Avoid sending a duplicate generic "任务状态已更新" reply
 	// when a member also opted into status_changes.
-	if start == nil && opts.overrideText == "" && msg.Type == "status_changed" {
+	if start == nil && opts.overrideText == "" && !opts.taskReply && msg.Type == "status_changed" {
 		if cat, catErr := issuestatus.CategoryWithError(ctx, h.Queries, ws, bug.Status); catErr == nil && (cat == issuestatus.CategoryDone || cat == issuestatus.CategoryClosed) {
 			var hasTopic bool
 			if err := h.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM local_syndra_feishu_issue_topic WHERE installation_id=$1 AND member_id=$2 AND issue_id=$3)`, selected.ID, user, bug.ID).Scan(&hasTopic); err == nil && hasTopic {
@@ -201,6 +227,8 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 	var rich bool
 	if opts.overrideText != "" {
 		content = opts.overrideText
+	} else if opts.taskReply {
+		content, rich = lark.FormatExpertReply(body, issueURL)
 	} else if start != nil {
 		content = fmt.Sprintf("我已开始排查 %s。需要你选分支，或有修复结果时，我会在这里告诉你。", msg.IssueIdentifier)
 	} else {
@@ -214,7 +242,7 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 		}
 	}
 	if root == "" {
-		root, err = h.expertIssueRoot(ctx, selected.ID, user, bug.ID, idType, recipient, func(key string) (string, error) {
+		root, _, err = h.expertIssueRoot(ctx, selected.ID, user, bug.ID, idType, recipient, func(key string) (string, error) {
 			card := lark.ExpertTopicCard(msg.IssueIdentifier, bug.Title, bug.Metadata, issueURL)
 			card.InstallationID, card.RecipientIDType, card.RecipientID, card.IdempotencyKey = creds, idType, recipient, key
 			return h.LarkAPIClient.SendMarkdownCard(ctx, card)
@@ -222,6 +250,13 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 	}
 	if err != nil {
 		return err
+	}
+	// For initial assignment (non-reopen), the topic cover card itself is the
+	// single first problem push; do not post a redundant legacy "你被指派了"
+	// reply inside the topic or re-notify when the topic already exists.
+	isReopen := c.CoalescedInboxID(msg.Type, msg.Details).Valid
+	if start == nil && opts.overrideText == "" && !opts.taskReply && msg.Type == "issue_assigned" && !isReopen {
+		return nil
 	}
 	var deliveredID string
 	send := func(thread bool) error {
@@ -231,7 +266,7 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 			return err
 		}
 		text := content
-		if c.CoalescedInboxID(msg.Type, msg.Details).Valid {
+		if isReopen {
 			text = "这个 Bug 已重新打开，当前状态：待办。"
 			if msg.Type == "issue_assigned" {
 				text = "这个 Bug 已重新打开，并重新指派给你，请继续处理。"
@@ -258,9 +293,22 @@ func (c SyndraExpertNotifications) send(ctx context.Context, msg notifications.N
 			_, err = h.DB.Exec(ctx, `UPDATE local_syndra_feishu_issue_topic SET root_message_id=$1 WHERE installation_id=$2 AND member_id=$3 AND issue_id=$4 AND root_message_id=$5`, next, selected.ID, user, bug.ID, root)
 		}
 	}
-	var review struct{ Reason, Repo, Code string }
-	if err == nil && deliveredID != "" && json.Unmarshal(msg.Details, &review) == nil && review.Reason == "syndra_code_review" {
-		err = h.Queries.LinkBugCodeReviewMessage(ctx, db.LinkBugCodeReviewMessageParams{WorkspaceID: ws, IssueID: bug.ID, MemberID: user, InstallationID: selected.ID, MessageID: pgtype.Text{String: deliveredID, Valid: true}, Repo: review.Repo, Code: review.Code})
+	if err == nil && deliveredID != "" {
+		for _, link := range opts.reviewLinks {
+			if link.Repo == "" || link.Code == "" {
+				continue
+			}
+			if linkErr := h.Queries.LinkBugCodeReviewMessage(ctx, db.LinkBugCodeReviewMessageParams{
+				WorkspaceID: ws, IssueID: bug.ID, MemberID: user, InstallationID: selected.ID,
+				MessageID: pgtype.Text{String: deliveredID, Valid: true}, Repo: link.Repo, Code: link.Code,
+			}); linkErr != nil && err == nil {
+				err = linkErr
+			}
+		}
+		var review struct{ Reason, Repo, Code string }
+		if json.Unmarshal(msg.Details, &review) == nil && review.Reason == "syndra_code_review" {
+			err = h.Queries.LinkBugCodeReviewMessage(ctx, db.LinkBugCodeReviewMessageParams{WorkspaceID: ws, IssueID: bug.ID, MemberID: user, InstallationID: selected.ID, MessageID: pgtype.Text{String: deliveredID, Valid: true}, Repo: review.Repo, Code: review.Code})
+		}
 	}
 	return err
 }

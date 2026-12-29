@@ -74,7 +74,7 @@ func IsWorkspaceBugExpert(ctx context.Context, q *db.Queries, agent db.Agent, wo
 	return false, nil
 }
 
-const bugAutomationAcceptance = "\n\n自动化验收：" + reviewAcceptance
+const bugAutomationAcceptance = "\n\n自动化验收：" + autoTriageAcceptance
 
 // The v1 sender repeats canonical fields in its optional metadata map. A
 // terminal snapshot can fill the last slot by adding solver information.

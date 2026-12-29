@@ -188,7 +188,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 	send := func(kind, recipient string) {
 		t.Helper()
 		texts, cards := len(api.sent), len(api.rootCards)
-		if err := n.Send(ctx, message); err != nil {
+		if err := n.send(ctx, message, message.InboxItemID, expertSendOptions{taskReply: true}); err != nil {
 			t.Fatal(err)
 		}
 		if len(api.sent) != texts+1 || len(api.rootCards) != cards+1 {
@@ -232,7 +232,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		review.Body = "**代码评审：COMMENT**\n\n已经核对本次修复。\n\n- 评审已完成。"
 		review.Details = json.RawMessage(`{"reason":"syndra_code_review","code":"0123456789ab","repo":"example/work"}`)
 		beforeCards, beforeText := len(api.cards), len(api.sent)
-		if err := n.Send(ctx, review); err != nil {
+		if err := n.send(ctx, review, review.InboxItemID, expertSendOptions{taskReply: true}); err != nil {
 			t.Fatal(err)
 		}
 		var dest lark.ReplyTarget
@@ -254,7 +254,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		api.topicMessages[early] = lark.LarkMessage{MessageID: early, ChatID: "oc_original", SenderID: bot.AppID, SenderType: "app", CreateTime: "1000"}
 		follow := message
 		follow.IssueID = another
-		if e := n.Send(ctx, follow); e != nil {
+		if e := n.send(ctx, follow, follow.InboxItemID, expertSendOptions{taskReply: true}); e != nil {
 			t.Fatal(e)
 		}
 		if len(api.rootCards) != initialRootCards || api.sent[len(api.sent)-1].ReplyTarget.MessageID != early {
@@ -263,7 +263,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		m := api.topicMessages[original]
 		m.ChatID = "oc_other_user"
 		api.topicMessages[original] = m
-		if err := n.Send(ctx, message); err != nil {
+		if err := n.send(ctx, message, message.InboxItemID, expertSendOptions{taskReply: true}); err != nil {
 			t.Fatal(err)
 		}
 		if api.sent[len(api.sent)-1].ReplyTarget.MessageID != firstRoot {
@@ -282,7 +282,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		next := message
 		next.IssueID, next.InboxItemID = id, uuid.NewString()
 		texts := len(api.sent)
-		if err := n.Send(ctx, next); err != nil {
+		if err := n.send(ctx, next, next.InboxItemID, expertSendOptions{taskReply: true}); err != nil {
 			t.Fatal(err)
 		}
 		if len(api.rootCards) != initialRootCards || len(api.sent) != texts+1 || api.sent[texts].ReplyTarget != (lark.ReplyTarget{MessageID: legacy, InThread: true}) {
@@ -305,7 +305,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		if err != nil || groupTarget != (lark.ReplyTarget{MessageID: "om_group_command", InThread: true}) {
 			t.Fatal(groupTarget, err)
 		}
-		if err := n.Send(ctx, data); err != nil {
+		if err := n.send(ctx, data, data.InboxItemID, expertSendOptions{taskReply: true}); err != nil {
 			t.Fatal(err)
 		}
 		secondRoot := api.sent[len(api.sent)-1].ReplyTarget.MessageID
@@ -332,7 +332,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		before := len(api.sent)
 		api.replyErr = &lark.APIError{Code: 230071}
 		defer func() { api.replyErr = nil }()
-		if err := n.Send(ctx, message); err != nil {
+		if err := n.send(ctx, message, message.InboxItemID, expertSendOptions{taskReply: true}); err != nil {
 			t.Fatal(err)
 		}
 		if len(api.sent) != before+2 || api.sent[before+1].ReplyTarget != (lark.ReplyTarget{MessageID: firstRoot}) {
@@ -340,7 +340,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		}
 		before = len(api.sent)
 		api.replyErr = &lark.APIError{Code: 230020}
-		if err := n.Send(ctx, message); err == nil || len(api.sent) != before+1 {
+		if err := n.send(ctx, message, message.InboxItemID, expertSendOptions{taskReply: true}); err == nil || len(api.sent) != before+1 {
 			t.Fatal("ambiguous or rate-limited send must not fan out")
 		}
 	})
@@ -362,7 +362,7 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			}
 		}
 	})
-	t.Run("QTB-1974 mentioned repair analysis and short receipt", func(t *testing.T) {
+	t.Run("QTB-1974 direct repair analysis and short receipt without legacy inbox chrome", func(t *testing.T) {
 		report, err := os.ReadFile("testdata/qtb-1974-mentioned.md")
 		if err != nil {
 			t.Fatal(err)
@@ -371,7 +371,15 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		msg.Type, msg.IssueStatus, msg.URL = "mentioned", "blocked", "https://multica.test/qtb-fe/issues/QTB-1974"
 		msg.Body = string(report)
 		texts := len(api.sent)
+		// Legacy inbox mentioned notification must NOT push into the Bug topic.
 		if err := n.Send(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+		if len(api.cards) != 0 || len(api.sent) != texts {
+			t.Fatalf("legacy mentioned notification leaked into Bug topic: cards=%d texts=%d", len(api.cards), len(api.sent)-texts)
+		}
+		// Direct agent task reply renders cleanly as Markdown without inbox headers.
+		if err := n.send(ctx, msg, msg.InboxItemID, expertSendOptions{taskReply: true}); err != nil {
 			t.Fatal(err)
 		}
 		if len(api.cards) != 1 || len(api.sent) != texts {
@@ -384,21 +392,24 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 		if card.InstallationID.AppID != bot.AppID || card.ReplyTarget != (lark.ReplyTarget{MessageID: firstRoot, InThread: true}) || card.IdempotencyKey != msg.InboxItemID {
 			t.Fatal("report changed recipient, sender or idempotency key")
 		}
-		for _, want := range []string{"你在 QTB-1974 中被提及", "当前状态：阻塞", "**分支及远端证据**", "**源码及验证**", "- `DrfPublicBooking.java:591`", "[open-platform](https://example.test/repos/open-platform)", "@负责人", msg.URL} {
+		for _, want := range []string{"**分支及远端证据**", "**源码及验证**", "- `DrfPublicBooking.java:591`", "[open-platform](https://example.test/repos/open-platform)", "@负责人"} {
 			if !strings.Contains(card.Markdown, want) {
 				t.Errorf("missing %q in report", want)
 			}
+		}
+		if strings.Contains(card.Markdown, "你在 QTB-1974 中被提及") || strings.Contains(card.Markdown, "当前状态：") {
+			t.Error("legacy inbox header leaked into direct agent reply")
 		}
 		if strings.Contains(card.Markdown, "mention://") || strings.Contains(card.Markdown, "[syndra-branch:") {
 			t.Error("internal metadata leaked")
 		}
 		msg.Body = "[@负责人](mention://member/00000000-0000-4000-8000-000000000001) 已记录分支，继续修复。"
 		msg.InboxItemID = uuid.NewString()
-		if err := n.Send(ctx, msg); err != nil {
+		if err := n.send(ctx, msg, msg.InboxItemID, expertSendOptions{taskReply: true}); err != nil {
 			t.Fatal(err)
 		}
-		if len(api.sent) != texts+1 || len(api.cards) != 1 || !strings.Contains(api.sent[texts].Text, "@负责人 已记录分支，继续修复。") || !strings.Contains(api.sent[texts].Text, msg.URL) {
-			t.Fatal("short receipt must remain a single text bubble with its issue URL")
+		if len(api.sent) != texts+1 || len(api.cards) != 1 || api.sent[texts].Text != "@负责人 已记录分支，继续修复。" {
+			t.Fatalf("short receipt must remain a clean single text bubble, got %q", api.sent[texts].Text)
 		}
 	})
 	t.Run("actual private chat task interprets a natural selection", func(t *testing.T) {
@@ -542,33 +553,46 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			t.Fatal(r)
 		}
 	})
-	t.Run("existing inbox delivery queue", func(t *testing.T) {
+	t.Run("existing inbox delivery queue filters legacy noise and delivers initial issue card", func(t *testing.T) {
 		bus := events.New()
 		d := notifications.NewDispatcher(testHandler.Queries, notifications.Config{Enabled: true, PollInterval: time.Second, BatchSize: 5, MaxAttempts: 2}, n)
 		d.RegisterInboxListener(bus)
-		item := first["wakeup_id"].(string)
-		f.Cleanup(t, "DELETE FROM notification_delivery WHERE inbox_item_id=$1", item)
-		event := events.Event{WorkspaceID: ws, Type: protocol.EventInboxNew, Payload: map[string]any{"item": map[string]any{"id": item, "type": "agent_blocked", "issue_id": &bug, "workspace_id": ws, "recipient_type": "member", "recipient_id": testUserID}}}
-		bus.Publish(event)
-		bus.Publish(event)
-		if f.Count(t, "SELECT count(*) FROM notification_delivery WHERE inbox_item_id=$1 AND status='pending'", item) != 1 {
-			t.Fatal("missing or duplicate expert delivery")
+		// Legacy agent_blocked inbox item must NOT enqueue into the expert topic channel.
+		blockedItem := first["wakeup_id"].(string)
+		f.Cleanup(t, "DELETE FROM notification_delivery WHERE inbox_item_id=$1", blockedItem)
+		blockedEvent := events.Event{WorkspaceID: ws, Type: protocol.EventInboxNew, Payload: map[string]any{"item": map[string]any{"id": blockedItem, "type": "agent_blocked", "issue_id": &bug, "workspace_id": ws, "recipient_type": "member", "recipient_id": testUserID}}}
+		bus.Publish(blockedEvent)
+		if f.Count(t, "SELECT count(*) FROM notification_delivery WHERE inbox_item_id=$1", blockedItem) != 0 {
+			t.Fatal("legacy agent_blocked unexpectedly enqueued into expert topic")
 		}
+		// Initial issue_assigned for a fresh bug enqueues once and sends ONLY the cover card.
+		freshMeta, _ := json.Marshal(map[string]any{"external_source": "syndra", "external_key": "syndra:prod:version_bug:2975", "bug_entity_type": "version_bug", "sync_source_env": "prod", "bug_assignee_name": handlerTestName, "bug_version_id": 2524})
+		freshBug := f.Issue(t, "Fresh queued bug", testutil.Cols{"number": 2975, "origin_type": "external_issue", "origin_id": externalissue.SyndraBugOriginID("prod", "version_bug", "syndra:prod:version_bug:2975"), "metadata": freshMeta, "assignee_type": "member", "assignee_id": testUserID})
+		assignItem := uuid.NewString()
+		f.Insert(t, "inbox_item", testutil.Cols{"id": assignItem, "workspace_id": ws, "recipient_type": "member", "recipient_id": testUserID, "type": "issue_assigned", "severity": "attention", "issue_id": freshBug, "title": "Fresh queued bug"})
+		f.Cleanup(t, "DELETE FROM notification_delivery WHERE inbox_item_id=$1", assignItem)
+		assignEvent := events.Event{WorkspaceID: ws, Type: protocol.EventInboxNew, Payload: map[string]any{"item": map[string]any{"id": assignItem, "type": "issue_assigned", "issue_id": &freshBug, "workspace_id": ws, "recipient_type": "member", "recipient_id": testUserID}}}
+		bus.Publish(assignEvent)
+		bus.Publish(assignEvent)
+		if f.Count(t, "SELECT count(*) FROM notification_delivery WHERE inbox_item_id=$1 AND status='pending'", assignItem) != 1 {
+			t.Fatal("missing or duplicate initial expert assignment delivery")
+		}
+		rootsBefore, textsBefore := len(api.rootCards), len(api.sent)
 		wctx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); d.RunWorker(wctx) }()
 		defer func() { cancel(); <-done }()
 		deadline := time.Now().Add(5 * time.Second)
-		for f.Count(t, "SELECT count(*) FROM notification_delivery WHERE inbox_item_id=$1 AND status='sent'", item) == 0 {
+		for f.Count(t, "SELECT count(*) FROM notification_delivery WHERE inbox_item_id=$1 AND status='sent'", assignItem) == 0 {
 			if time.Now().After(deadline) {
-				t.Fatal("expert prompt was not sent")
+				t.Fatal("initial assignment cover card was not sent")
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		cancel()
 		<-done
-		if body := api.sent[len(api.sent)-1].Text; !strings.Contains(body, "QTB-1974") || !strings.Contains(body, "gitee.com/example/backend") {
-			t.Fatal("lost original issue and repository in prompt")
+		if len(api.rootCards) != rootsBefore+1 || len(api.sent) != textsBefore || !strings.Contains(api.rootCards[rootsBefore].Header, "QTB-2975") {
+			t.Fatalf("expected 1 cover card and 0 duplicate text replies, got roots=%d texts=%d", len(api.rootCards)-rootsBefore, len(api.sent)-textsBefore)
 		}
 	})
 	t.Run("repo basename must be unique", func(t *testing.T) {
@@ -619,6 +643,9 @@ func TestSyndraExpertOriginalBugAndFeishu(t *testing.T) {
 			{"900019_local_syndra_expert_agent_native_instructions", "up", "分支确认不再生成单独任务卡"},
 			{"900020_local_syndra_expert_flexible_execution", "up", "不用流程状态硬性拦截"},
 			{"900020_local_syndra_expert_flexible_execution", "up", "不用流程状态硬性拦截"},
+			{"900021_local_syndra_expert_triage_first", "up", "自动派单的 Bug 首轮先只读排查"},
+			{"900021_local_syndra_expert_triage_first", "up", "自动派单的 Bug 首轮先只读排查"},
+			{"900021_local_syndra_expert_triage_first", "down", "不用流程状态硬性拦截"},
 			{"900020_local_syndra_expert_flexible_execution", "down", "分支确认不再生成单独任务卡"},
 			{"900019_local_syndra_expert_agent_native_instructions", "down", "负责人选择 PR 就只建 PR"},
 		} {

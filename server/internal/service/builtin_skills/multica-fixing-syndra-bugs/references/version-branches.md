@@ -2,6 +2,8 @@
 
 A personal default belongs to one **workspace + Syndra source environment + repository + version ID + current human assignee UUID**. The server stores it directly per person and version without creating a separate confirmation task card. Confirming once automatically resumes any other waiting Bugs for the same person/repo/version and applies to all subsequent Bugs of that version without asking again. Do not use the issue creator, agent ID, suffix preference, or another developer's confirmation as a substitute.
 
+On an automatic Bug arrival in initial read-only triage, do **not** block on `syndra-branch` confirmation before giving the owner a root-cause analysis — inspect the relevant branch read-only first, report whether it is a Bug and why, and only run `syndra-branch` confirmation once the owner confirms they want you to modify code.
+
 In the verified SSH worktree, **always list live remote candidates first**, then call `syndra-branch` with those candidates:
 
 ```bash

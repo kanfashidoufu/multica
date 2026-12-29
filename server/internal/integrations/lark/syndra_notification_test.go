@@ -38,3 +38,20 @@ func TestExpertReportPreviewKeepsCompleteBlocks(t *testing.T) {
 		t.Error("exact rune limit must retain the whole paragraph")
 	}
 }
+
+func TestFormatExpertReplyOmitsLegacyHeader(t *testing.T) {
+	const link = "https://multica.test/qtb-fe/issues/QTB-3036"
+	got, rich := FormatExpertReply("[@开发](mention://member/00000000-0000-4000-8000-000000000001) 已合并到 test 分支。[syndra-branch:00000000-0000-4000-8000-000000000002]", link)
+	if rich || got != "@开发 已合并到 test 分支。" {
+		t.Fatalf("unexpected plain reply: got=%q rich=%v", got, rich)
+	}
+	md, rich := FormatExpertReply("**合并完成**\n\n- 目标：`test`\n- 提交：`abc123`", link)
+	if !rich || md != "**合并完成**\n\n- 目标：`test`\n- 提交：`abc123`" {
+		t.Fatalf("unexpected markdown reply: got=%q rich=%v", md, rich)
+	}
+	long := "**分析结论**\n\n" + strings.Repeat("测", expertReportLimit)
+	clipped, rich := FormatExpertReply(long, link)
+	if !rich || !strings.Contains(clipped, "正文较长") || !strings.Contains(clipped, "[查看完整结果]("+link+")") {
+		t.Fatalf("truncated reply missing link: %q", clipped)
+	}
+}

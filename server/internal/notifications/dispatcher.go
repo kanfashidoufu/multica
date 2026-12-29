@@ -48,6 +48,12 @@ type coalescingChannel interface {
 	CoalescedInboxID(notifType string, details json.RawMessage) pgtype.UUID
 }
 
+// A channel can restrict which inbox notification types it enqueues without
+// affecting in-app inbox rows or other channels.
+type filteringChannel interface {
+	AllowsInboxEvent(notifType string, details json.RawMessage) bool
+}
+
 // Installation channels address the recipient using their own app's identity,
 // rather than the deployment-wide provider open_id in the inbox projection.
 type InstallationChannel interface {
@@ -136,7 +142,11 @@ func (d *Dispatcher) enqueueInboxEvent(e events.Event) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	details, _ := item["details"].(json.RawMessage)
 	for channelName, channel := range d.channels {
+		if filter, ok := channel.(filteringChannel); ok && !filter.AllowsInboxEvent(notifType, details) {
+			continue
+		}
 		pref := channelName
 		if scoped, ok := channel.(InstallationChannel); ok {
 			raw, _ := item["issue_id"].(string)
@@ -165,7 +175,6 @@ func (d *Dispatcher) enqueueInboxEvent(e events.Event) {
 		}
 		dedupeID := inboxItemID
 		if c, ok := channel.(coalescingChannel); ok {
-			details, _ := item["details"].(json.RawMessage)
 			if id := c.CoalescedInboxID(notifType, details); id.Valid {
 				dedupeID = id
 			}

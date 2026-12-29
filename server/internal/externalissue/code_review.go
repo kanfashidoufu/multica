@@ -17,6 +17,8 @@ import (
 
 const reviewAcceptance = "使用 multica-fixing-syndra-bugs。在独立 SSH worktree 修复并验证，默认通过 qtb-tech-design 调用 qtb-local-code-review 独立评审后回报负责人。未收到负责人指示时不擅自推送或合并；只要负责人明确提出修改、重新评审、提 PR、关闭或重开 PR、或直合到指定分支等运行时支持的操作，均直接按用户要求执行，不再用流程状态硬性拦截。"
 
+const autoTriageAcceptance = "使用 multica-fixing-syndra-bugs。自动派单首轮仅做只读排查，不直接修复：先结合描述、截图、代码和日志判断该问题是否真的是代码 Bug；若不是代码 Bug（或信息不足），给出有依据的说明并置为 in_review 等待负责人处理；若确认为 Bug，先把问题根因、涉及仓库/文件及参考分支、初步修复思路发给负责人，置为 in_review 等待负责人确认后再改代码（首轮不要改代码、不要提交推送、不要提 PR，也不要先阻塞在分支确认上）。待负责人明确回复确认修复后，再按流程在独立 SSH worktree 确认或复用个人版本分支、修复并验证，默认通过 qtb-tech-design 调用 qtb-local-code-review 独立评审后回报负责人；未收到负责人指示时不擅自推送或合并；只要负责人明确提出修改、重新评审、提 PR、关闭或重开 PR、或直合到指定分支等运行时支持的操作，均直接按用户要求执行，不再用流程状态硬性拦截。"
+
 type ReviewInput struct {
 	Supersedes   string `json:"supersedes,omitempty"`
 	SkillVersion string `json:"skill_version"`

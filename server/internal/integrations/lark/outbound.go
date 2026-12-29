@@ -547,7 +547,11 @@ func (p *Patcher) sendChatReply(ctx context.Context, creds InstallationCredentia
 		// delivery path no-ops on its own when the reply carried no
 		// files, so this costs one lookup and never a stray message.
 		handedOff = p.deliverAttachmentsAsync(ctx, creds, binding, target, workspaceID, payload)
-		return nil
+		if !handedOff && expertReplyRoot(binding) != "" {
+			content = "已收到你的消息，正在处理中，完成后会在这里回复你。"
+		} else {
+			return nil
+		}
 	}
 	content = p.linkReplyReferences(ctx, workspaceID, content)
 	// A plain answer with bound images also needs an updatable card. The

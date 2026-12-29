@@ -194,7 +194,7 @@ func TestSyndraFeishuAutomaticAndDelegatedCodeReview(t *testing.T) {
 		t.Fatal(msg.Body)
 	}
 	sender := SyndraExpertNotifications{Handler: h}
-	if e := sender.Send(t.Context(), msg); e != nil {
+	if e := sender.send(t.Context(), msg, msg.InboxItemID, expertSendOptions{taskReply: true}); e != nil {
 		t.Fatal(e)
 	}
 	if len(api.cards) != 1 {

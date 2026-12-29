@@ -23,7 +23,7 @@ var (
 // FormatExpertNotification decides on the comment body alone. The inbox header
 // and the automatic issue link must not promote a short receipt to a card.
 func FormatExpertNotification(header, body, issueURL string) (string, bool) {
-	body = strings.TrimSpace(expertBranchMark.ReplaceAllString(expertMemberLink.ReplaceAllString(body, "$1"), ""))
+	body = sanitizeExpertBody(body)
 	rich := containsMarkdown(body)
 	if rich {
 		header = expertHeaderText.Replace(header)
@@ -47,6 +47,40 @@ func FormatExpertNotification(header, body, issueURL string) (string, bool) {
 		return strings.Join(parts, "\n\n"), true
 	}
 	return strings.Join(parts, "\n"), false
+}
+
+// FormatExpertReply formats a direct agent reply inside a Bug Feishu topic
+// without legacy inbox notification headers. The body alone chooses between a
+// Markdown card and a plain text bubble.
+func FormatExpertReply(body, issueURL string) (string, bool) {
+	body = sanitizeExpertBody(body)
+	rich := containsMarkdown(body)
+	preview, omitted := expertReportPreview(body)
+	var parts []string
+	if preview != "" {
+		parts = append(parts, preview)
+	}
+	if omitted {
+		parts = append(parts, "正文较长，请到原任务查看完整结果。")
+		if issueURL != "" {
+			if rich {
+				parts = append(parts, "[查看完整结果]("+issueURL+")")
+			} else {
+				parts = append(parts, issueURL)
+			}
+		}
+	}
+	if len(parts) == 0 && issueURL != "" {
+		return "任务已处理完成，请查看详情：\n" + issueURL, false
+	}
+	if rich {
+		return strings.Join(parts, "\n\n"), true
+	}
+	return strings.Join(parts, "\n"), false
+}
+
+func sanitizeExpertBody(body string) string {
+	return strings.TrimSpace(expertBranchMark.ReplaceAllString(expertMemberLink.ReplaceAllString(body, "$1"), ""))
 }
 
 func expertReportPreview(body string) (string, bool) {

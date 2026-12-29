@@ -873,6 +873,19 @@ func TestPatcherExpertTopicNeverFallsBackToUnrelatedMainDM(t *testing.T) {
 	}
 }
 
+func TestPatcherExpertTopicEmptyOutputSendsFallbackAck(t *testing.T) {
+	p, q, api := newTestPatcher(t)
+	q.binding.ChatType = string(ChatTypeP2P)
+	q.binding.ChannelChatID = "oc_dm:om_task"
+	q.binding.Config = []byte(`{"chat_id":"oc_dm","syndra_issue":"QTB-3036","syndra_root":"om_task"}`)
+	q.binding.LastMessageID = pgtype.Text{String: "om_child", Valid: true}
+	task := uuidFromString(t, "ee444444-ee44-ee44-ee44-eeeeeeeeeeee")
+	p.handleEvent(events.Event{Type: protocol.EventChatDone, TaskID: uuidString(task), ChatSessionID: uuidString(q.binding.ChatSessionID), Payload: protocol.ChatDonePayload{Content: ""}})
+	if len(api.textSent) != 1 || api.textSent[0].ReplyTarget != (ReplyTarget{MessageID: "om_task", InThread: true}) || !strings.Contains(api.textSent[0].Text, "已收到") {
+		t.Fatalf("expected fallback ack in expert Bug topic, got: %+v", api.textSent)
+	}
+}
+
 func TestPatcherPrivateMarkdownIsNotFlattened(t *testing.T) {
 	for _, body := range []string{"**验证通过**", "用 `feature/v3.1609_一二期` 吗？", "[查看任务](https://multica.test/issues/QTB-1974)", "# 结果\n- 已通过"} {
 		t.Run(body, func(t *testing.T) {

@@ -140,7 +140,8 @@ func TestSyndraFirstFeishuReply(t *testing.T) {
 		t.Fatal("original topic not recovered", m.IssueTopicKey, e)
 	}
 	n := SyndraExpertNotifications{Handler: h}
-	if err := n.Send(ctx, notifications.NotificationMessage{WorkspaceID: ws, IssueID: bug, IssueIdentifier: "QTB-2206", RecipientUserID: testUserID, InboxItemID: uuid.NewString(), Body: "请选择开发分支"}); err != nil {
+	replyKey := uuid.NewString()
+	if err := n.send(ctx, notifications.NotificationMessage{WorkspaceID: ws, IssueID: bug, IssueIdentifier: "QTB-2206", RecipientUserID: testUserID, InboxItemID: replyKey, Body: "请选择开发分支"}, replyKey, expertSendOptions{taskReply: true}); err != nil {
 		t.Fatal(err)
 	}
 	if len(api.rootCards) != 0 || len(api.sent) != 1 || api.sent[0].ReplyTarget.MessageID != "om_original" {

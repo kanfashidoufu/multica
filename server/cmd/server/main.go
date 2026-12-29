@@ -830,7 +830,7 @@ func main() {
 	if expertDispatcher != nil {
 		go expertDispatcher.RunWorker(sweepCtx)
 		expertNotifier := handler.SyndraExpertNotifications{Handler: h}
-		go expertNotifier.RunRepairStarts(sweepCtx, bus, notifications.ConfigFromEnv())
+		expertNotifier.StartTaskReplies(sweepCtx, bus, notifications.ConfigFromEnv())
 		expertNotifier.StartIssueClosures(sweepCtx, bus, notifications.ConfigFromEnv())
 	}
 	go invitationNotifier.RunWorker(sweepCtx)
