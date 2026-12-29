@@ -235,7 +235,7 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/multica-backend:${{ steps.meta.outputs.version }}
 
       - name: Login to QTB registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: hz-qtb-registry.cn-hangzhou.cr.aliyuncs.com
           username: ${{ secrets.QTB_REGISTRY_USERNAME }}
@@ -378,7 +378,7 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/multica-web:${{ steps.meta.outputs.version }}
 
       - name: Login to QTB registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: hz-qtb-registry.cn-hangzhou.cr.aliyuncs.com
           username: ${{ secrets.QTB_REGISTRY_USERNAME }}

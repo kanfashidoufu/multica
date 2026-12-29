@@ -22,6 +22,7 @@ var ownDatabase = map[string]bool{
 	"cmd/migrate":         true, // migration fixtures, own databases
 	"internal/migrations": true, // migration fixtures, own databases
 	"internal/attributionbackfill/backfill_test.go":               true, // own schema
+	"internal/externalissue/syndra_bug_agent_routing_test.go":     true, // IsolatedDB
 	"internal/maintenance/job_test.go":                            true, // own schema
 	"internal/service/delegated_failure_recovery_settled_test.go": true, // IsolatedDB
 	"internal/service/task_claim_trigger_test.go":                 true, // IsolatedDB
