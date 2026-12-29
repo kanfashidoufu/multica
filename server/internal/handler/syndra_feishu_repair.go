@@ -275,7 +275,7 @@ func (h *Handler) forwardFeishuBugFollowup(ctx context.Context, t branchChatTurn
 	h.publish(protocol.EventCommentCreated, uuidToString(t.ws.ID), "member", actor, map[string]any{
 		"comment": resp, "issue_title": bug.Title, "issue_status": bug.Status, "issue_revision": row.IssueRevision,
 	})
-	outcomes := h.triggerTasksForComment(ctx, bug, comment, nil, "member", actor, actor, nil, commentSteerRequest{})
+	outcomes, _ := h.triggerTasksForComment(ctx, bug, comment, nil, "member", actor, actor, nil, commentSteerRequest{})
 	for _, out := range outcomes {
 		if out.TargetType == "agent" && out.TargetID == uuidToString(t.inst.AgentID) && out.Status == DispatchBlocked {
 			return fmt.Sprintf("已把你的要求记录到 %s，但修复专家当前未能启动（%s），请检查运行时状态或稍后重试。", key, out.ReasonCode), nil

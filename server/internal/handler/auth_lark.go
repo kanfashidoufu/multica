@@ -74,13 +74,13 @@ func (h *Handler) LarkLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokenString, err := h.issueJWT(user)
+	cookieToken, tokenString, err := h.issueLoginSessions(user)
 	if err != nil {
 		slog.Warn("lark login failed", append(logger.RequestAttrs(r), "error", err, "user_id", uuidToString(user.ID))...)
 		writeError(w, http.StatusInternalServerError, "failed to generate token")
 		return
 	}
-	if err := auth.SetAuthCookies(w, tokenString); err != nil {
+	if err := auth.SetAuthCookies(w, cookieToken); err != nil {
 		slog.Warn("failed to set auth cookies", "error", err)
 	}
 	if h.CFSigner != nil {
@@ -208,7 +208,10 @@ func (h *Handler) completeLarkLoginOnboarding(r *http.Request, user db.User) (db
 	if user.OnboardedAt.Valid {
 		return user, nil
 	}
-	user, err := h.Queries.MarkUserOnboarded(r.Context(), user.ID)
+	user, err := h.Queries.MarkUserOnboarded(r.Context(), db.MarkUserOnboardedParams{
+		ID:               user.ID,
+		LearnedNewLayout: h.newLayoutEnabled(r.Context(), "", uuidToString(user.ID)),
+	})
 	if err != nil {
 		return user, err
 	}
