@@ -30,7 +30,11 @@ func (h *Handler) ImportExternalIssue(w http.ResponseWriter, r *http.Request) {
 	importer := &externalissue.Importer{
 		Queries:      h.Queries,
 		IssueService: h.IssueService,
-		Bus:          h.Bus,
+		Storage:      h.Storage,
+		AttachmentMarkdownURL: func(att db.Attachment) string {
+			return h.buildMarkdownURL(att, uuidToString(att.ID))
+		},
+		Bus: h.Bus,
 		BroadcastPayload: func(ctx context.Context, issue db.Issue, attachments []db.Attachment) map[string]any {
 			return map[string]any{"issue": buildIssueResponse(ctx, issue, attachments)}
 		},
@@ -100,7 +104,7 @@ func handleExternalBugSync(w http.ResponseWriter, r *http.Request, importer *ext
 				created = true
 			}
 			if item.Issue.ID.Valid {
-				body["issue"] = buildIssueResponse(r.Context(), item.Issue, nil)
+				body["issue"] = buildIssueResponse(r.Context(), item.Issue, item.Attachments)
 			}
 		}
 		items = append(items, body)
@@ -125,7 +129,7 @@ func handleExternalBugSync(w http.ResponseWriter, r *http.Request, importer *ext
 		resp["source_record_id"] = item.SourceRecordID
 		resp["external_key"] = item.ExternalKey
 		resp["bug_id"] = item.BugID
-		resp["issue"] = buildIssueResponse(r.Context(), item.Issue, nil)
+		resp["issue"] = buildIssueResponse(r.Context(), item.Issue, item.Attachments)
 	}
 	writeJSON(w, status, resp)
 }

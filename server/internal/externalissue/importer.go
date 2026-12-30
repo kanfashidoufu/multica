@@ -128,17 +128,18 @@ func (c Config) withDefaults() Config {
 
 type Importer struct {
 	// Optional, server-configured admission for the dedicated Syndra Bug workspace.
-	ProvisionBugMember func(context.Context, pgtype.UUID, BugSyncPayload, BugSyncItem) (db.Member, string, error)
-	Queries            *db.Queries
-	IssueService       *service.IssueService
-	Storage            storage.Storage
-	LarkInstallations  *lark.InstallationService
-	LarkAPIClient      lark.APIClient
-	Bus                *events.Bus
-	BroadcastPayload   func(ctx context.Context, issue db.Issue, attachments []db.Attachment) map[string]any
-	HTTPClient         *http.Client
-	Logger             *slog.Logger
-	Config             Config
+	ProvisionBugMember    func(context.Context, pgtype.UUID, BugSyncPayload, BugSyncItem) (db.Member, string, error)
+	AttachmentMarkdownURL func(db.Attachment) string
+	Queries               *db.Queries
+	IssueService          *service.IssueService
+	Storage               storage.Storage
+	LarkInstallations     *lark.InstallationService
+	LarkAPIClient         lark.APIClient
+	Bus                   *events.Bus
+	BroadcastPayload      func(ctx context.Context, issue db.Issue, attachments []db.Attachment) map[string]any
+	HTTPClient            *http.Client
+	Logger                *slog.Logger
+	Config                Config
 
 	larkAppTokenMu sync.Mutex
 	larkAppToken   cachedLarkAppToken
@@ -303,14 +304,16 @@ type BugSyncResult struct {
 }
 
 type BugSyncItemResult struct {
-	Ignored        bool
-	Reason         string
-	Issue          db.Issue
-	Existing       bool
-	Provider       string
-	SourceRecordID string
-	ExternalKey    string
-	BugID          int64
+	Ignored          bool
+	Reason           string
+	Issue            db.Issue
+	Existing         bool
+	Attachments      []db.Attachment
+	AttachmentErrors []AttachmentError
+	Provider         string
+	SourceRecordID   string
+	ExternalKey      string
+	BugID            int64
 }
 
 type AttachmentError struct {
@@ -785,7 +788,6 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 		)
 		return BugSyncItemResult{}, ErrMissingTitle
 	}
-	description := bugIssueDescription(item)
 	state := bugStateForSync(provider, item)
 	status := state.status
 	priority := bugIssuePriority(item)
@@ -802,7 +804,7 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 		"title", title,
 		"status", status,
 		"priority", priority,
-		"description_present", strings.TrimSpace(description) != "",
+		"description_present", strings.TrimSpace(item.Description) != "",
 		"metadata_key_count", len(metadata),
 	)
 
@@ -821,6 +823,18 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 			"issue_id", util.UUIDToString(existing.ID),
 			"issue_number", existing.Number,
 		)
+		existingAttachments, _ := i.Queries.ListAttachmentsByIssue(ctx, db.ListAttachmentsByIssueParams{
+			IssueID:     existing.ID,
+			WorkspaceID: existing.WorkspaceID,
+		})
+		description := bugIssueDescription(item)
+		var mirrored bugAssetMirrorResult
+		if !isStaleBugSyncSnapshot(existing, metadata) {
+			mirrored = i.mirrorSyndraBugAssets(ctx, payload, item, workspaceID, originID, existing.ID, assignment.Reviewer.UserID, existingAttachments)
+			description = mirrored.Description
+		} else {
+			mirrored.Attachments = existingAttachments
+		}
 		existing, updated, notice, err := i.updateBugSyncMirror(ctx, existing, assignment, title, description, state, priority, metadata)
 		if err != nil {
 			i.warn("external bug sync: existing issue update failed",
@@ -850,12 +864,14 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 		i.publishExternalIssueUpdated(ctx, existing, updated, "external_bug_sync", notice)
 		i.publishIssueMetadataChanged(updated, "external_bug_sync")
 		return BugSyncItemResult{
-			Issue:          updated,
-			Existing:       true,
-			Provider:       provider,
-			SourceRecordID: recordID,
-			ExternalKey:    item.ExternalKey,
-			BugID:          item.BugID,
+			Issue:            updated,
+			Existing:         true,
+			Attachments:      mirrored.Attachments,
+			AttachmentErrors: mirrored.Errors,
+			Provider:         provider,
+			SourceRecordID:   recordID,
+			ExternalKey:      item.ExternalKey,
+			BugID:            item.BugID,
 		}, nil
 	}
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -870,6 +886,8 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 		return BugSyncItemResult{}, fmt.Errorf("lookup existing bug issue by origin: %w", err)
 	}
 
+	mirrored := i.mirrorSyndraBugAssets(ctx, payload, item, workspaceID, originID, pgtype.UUID{}, assignment.Reviewer.UserID, nil)
+	description := mirrored.Description
 	createOpts := service.IssueCreateOpts{
 		ActorID:  util.UUIDToString(assignment.Reviewer.UserID),
 		Platform: "external_import:" + provider,
@@ -891,9 +909,11 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 		CreatorID:      assignment.Reviewer.UserID,
 		OriginType:     pgtype.Text{String: OriginType, Valid: true},
 		OriginID:       originID,
+		AttachmentIDs:  mirrored.LinkAttachmentIDs,
 		AllowDuplicate: true,
 	}, createOpts)
 	if isUniqueViolation(err, "idx_issue_external_origin_unique") {
+		i.deleteUnlinkedAttachments(ctx, workspaceID, mirrored.CreatedByMeIDs)
 		existing, lookupErr := i.Queries.GetIssueByOrigin(ctx, db.GetIssueByOriginParams{
 			WorkspaceID: workspaceID,
 			OriginType:  pgtype.Text{String: OriginType, Valid: true},
@@ -909,7 +929,19 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 				"issue_id", util.UUIDToString(existing.ID),
 				"issue_number", existing.Number,
 			)
-			existing, updated, notice, updateErr := i.updateBugSyncMirror(ctx, existing, assignment, title, description, state, priority, metadata)
+			existingAttachments, _ := i.Queries.ListAttachmentsByIssue(ctx, db.ListAttachmentsByIssueParams{
+				IssueID:     existing.ID,
+				WorkspaceID: existing.WorkspaceID,
+			})
+			racedDescription := bugIssueDescription(item)
+			var racedMirrored bugAssetMirrorResult
+			if !isStaleBugSyncSnapshot(existing, metadata) {
+				racedMirrored = i.mirrorSyndraBugAssets(ctx, payload, item, workspaceID, originID, existing.ID, assignment.Reviewer.UserID, existingAttachments)
+				racedDescription = racedMirrored.Description
+			} else {
+				racedMirrored.Attachments = existingAttachments
+			}
+			existing, updated, notice, updateErr := i.updateBugSyncMirror(ctx, existing, assignment, title, racedDescription, state, priority, metadata)
 			if updateErr != nil {
 				i.warn("external bug sync: raced issue update failed",
 					"provider", provider,
@@ -936,16 +968,19 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 			i.publishExternalIssueUpdated(ctx, existing, updated, "external_bug_sync", notice)
 			i.publishIssueMetadataChanged(updated, "external_bug_sync")
 			return BugSyncItemResult{
-				Issue:          updated,
-				Existing:       true,
-				Provider:       provider,
-				SourceRecordID: recordID,
-				ExternalKey:    item.ExternalKey,
-				BugID:          item.BugID,
+				Issue:            updated,
+				Existing:         true,
+				Attachments:      racedMirrored.Attachments,
+				AttachmentErrors: racedMirrored.Errors,
+				Provider:         provider,
+				SourceRecordID:   recordID,
+				ExternalKey:      item.ExternalKey,
+				BugID:            item.BugID,
 			}, nil
 		}
 	}
 	if err != nil {
+		i.deleteUnlinkedAttachments(ctx, workspaceID, mirrored.CreatedByMeIDs)
 		i.warn("external bug sync: issue create failed",
 			"provider", provider,
 			"workspace_id", util.UUIDToString(workspaceID),
@@ -980,13 +1015,19 @@ func (i *Importer) importBugSyncItem(ctx context.Context, payload BugSyncPayload
 	}
 	i.publishIssueMetadataChanged(updated, "external_bug_sync")
 
+	attachments := res.Attachments
+	if len(attachments) == 0 && len(mirrored.Attachments) > 0 {
+		attachments = mirrored.Attachments
+	}
 	i.notifyAssignee(ctx, updated, assignment.Reviewer.UserID, false)
 	return BugSyncItemResult{
-		Issue:          updated,
-		Provider:       provider,
-		SourceRecordID: recordID,
-		ExternalKey:    item.ExternalKey,
-		BugID:          item.BugID,
+		Issue:            updated,
+		Attachments:      attachments,
+		AttachmentErrors: mirrored.Errors,
+		Provider:         provider,
+		SourceRecordID:   recordID,
+		ExternalKey:      item.ExternalKey,
+		BugID:            item.BugID,
 	}, nil
 }
 
@@ -1264,7 +1305,11 @@ func bugIssueTitle(item BugSyncItem) string {
 }
 
 func bugIssueDescription(item BugSyncItem) string {
-	if description := cleanBugHTMLText(item.Description); description != "" {
+	return bugIssueDescriptionWithResolver(item, nil)
+}
+
+func bugIssueDescriptionWithResolver(item BugSyncItem, resolveImage func(rawSrc, alt string) (string, bool)) string {
+	if description := cleanBugHTMLTextWithImageResolver(item.Description, resolveImage); description != "" {
 		return description
 	}
 	var parts []string
@@ -1293,6 +1338,10 @@ func bugIssueDescription(item BugSyncItem) string {
 }
 
 func cleanBugHTMLText(input string) string {
+	return cleanBugHTMLTextWithImageResolver(input, nil)
+}
+
+func cleanBugHTMLTextWithImageResolver(input string, resolveImage func(rawSrc, alt string) (string, bool)) string {
 	input = strings.TrimSpace(input)
 	if input == "" {
 		return ""
@@ -1300,7 +1349,7 @@ func cleanBugHTMLText(input string) string {
 	if !strings.Contains(input, "<") {
 		return normalizeBugText(input)
 	}
-	text := replaceBugImageTagsWithMarkdown(input)
+	text := replaceBugImageTagsWithMarkdownResolver(input, resolveImage)
 	text = bugBreakTagRE.ReplaceAllString(text, "\n")
 	// Closing block tags already provide the line boundary. Replacing both
 	// </p> and the immediately following <p> with newlines inserts an empty
@@ -1312,6 +1361,10 @@ func cleanBugHTMLText(input string) string {
 }
 
 func replaceBugImageTagsWithMarkdown(input string) string {
+	return replaceBugImageTagsWithMarkdownResolver(input, nil)
+}
+
+func replaceBugImageTagsWithMarkdownResolver(input string, resolveImage func(rawSrc, alt string) (string, bool)) string {
 	tokenizer := htmltokenizer.NewTokenizer(strings.NewReader(input))
 	var b strings.Builder
 	changed := false
@@ -1339,7 +1392,7 @@ func replaceBugImageTagsWithMarkdown(input string) string {
 				attrs[strings.ToLower(string(key))] = string(value)
 				hasAttr = more
 			}
-			if markdown, ok := bugImageMarkdown(attrs); ok {
+			if markdown, ok := bugImageMarkdownWithResolver(attrs, resolveImage); ok {
 				b.WriteString(markdown)
 			} else {
 				b.WriteString(raw)
@@ -1352,18 +1405,29 @@ func replaceBugImageTagsWithMarkdown(input string) string {
 }
 
 func bugImageMarkdown(attrs map[string]string) (string, bool) {
-	src := strings.TrimSpace(htmlstd.UnescapeString(attrs["src"]))
-	if !isAllowedBugImageSrc(src) {
-		return "", false
-	}
+	return bugImageMarkdownWithResolver(attrs, nil)
+}
+
+func bugImageMarkdownWithResolver(attrs map[string]string, resolveImage func(rawSrc, alt string) (string, bool)) (string, bool) {
+	rawSrc := strings.TrimSpace(htmlstd.UnescapeString(attrs["src"]))
 	alt := strings.TrimSpace(htmlstd.UnescapeString(attrs["alt"]))
 	if alt == "" {
-		if parsed, err := url.Parse(src); err == nil {
+		if parsed, err := url.Parse(rawSrc); err == nil {
 			base := path.Base(parsed.Path)
 			if base != "." && base != "/" {
 				alt = base
 			}
 		}
+	}
+	src := rawSrc
+	trustedAttachmentPath := false
+	if resolveImage != nil {
+		resolved, mirrored := resolveImage(rawSrc, alt)
+		src = strings.TrimSpace(resolved)
+		trustedAttachmentPath = mirrored && strings.HasPrefix(src, "/api/attachments/")
+	}
+	if !trustedAttachmentPath && !isAllowedBugImageSrc(src) {
+		return "", false
 	}
 	return fmt.Sprintf("![%s](%s)", escapeMarkdownLabel(alt), escapeMarkdownDestination(src)), true
 }
